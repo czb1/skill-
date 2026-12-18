@@ -1,0 +1,862 @@
+function updateActiveSkillResult() {
+  if (!activeSkill.value) return;
+  const id = activeSkill.value.skill_id;
+  const latest = skillResults.value.find(skill => skill.skill_id === id);
+  if (latest) activeSkill.value = latest;
+  else closeSkillDrawer();
+}
+function skillNoLongerVisible(skill: SkillEvalSkillResult): boolean {
+  return SKILL_MODE_KEYS.every(key => {
+    const result = skillModeResult(skill, key);
+    const status = normalizeSkillModeStatus(result?.status || '');
+    return ['not_evaluated', 'failed', 'cancelled', 'canceled'].includes(status);
+  });
+}
+async function refreshSkillRecords(ids: Set<string>, requestSummary = false) {
+  const signal = skillViewAbort.signal;
+  if (!isCurrentSkillView(signal) || skillResultsLoading.value || skillResultsRefreshing.value) return;
+  if (!ids.size) {
+    scheduleSkillRefresh();
+    return;
+  }
+  stopPollingSkillResults();
+  skillResultsRefreshing.value = true;
+  let refreshPage = false;
+  try {
+    const scope = skillScopeParams();
+    const summary: SkillReportQuery = { include_reports: true, report_view: 'summary' };
+    const items = preserveLoadedSkillReports(await findScopedSkillResults(ids, scope, signal, requestSummary ? summary : undefined));
+    if (!isCurrentSkillView(signal)) return;
+    const needsSummary = requestSummary ? [] : items.filter(skill => SKILL_MODE_KEYS.some(mode =>
+        skillModeResult(skill, mode)?.report_status === 'unloaded')).map(skill => skill.skill_id);
+    const summaries = needsSummary.length ? await findScopedSkillResults(new Set(needsSummary), scope, signal, summary) : [];
+    if (!isCurrentSkillView(signal)) return;
+    const loaded = new Map(items.map(skill => [skill.skill_id, skill]));
+    preserveLoadedSkillReports(summaries).forEach(skill => loaded.set(skill.skill_id, skill));
+    const removed = skillResults.value.some(skill => {
+      const current = loaded.get(skill.skill_id);
+      return current && skillNoLongerVisible(current);
+    });
+    const observationChanged = observeSkillResults([...loaded.values()]);
+    skillResults.value = skillResults.value.map(skill => {
+      const updated = loaded.get(skill.skill_id);
+      if (!updated) return skill;
+      if (requestSummary && SKILL_MODE_KEYS.some(mode => skillModeResult(skill, mode)?.report_status === 'pending'
+          && skillModeResult(updated, mode)?.report_status === 'ready')) {
+        summaryPollAttempts = 0;
+      }
+      return updated;
+    });
+    updateActiveSkillResult();
+    refreshPage = observationChanged || removed;
+    const record = skillHistory.get(displayedSkillPage);
+    if (record && !refreshPage) {
+      // 部分刷新仅更新行，不能延长同页其他数据的有效期。
+      record.data = { items: skillResults.value, total: skillTotal.value };
+      record.expires = Math.min(record.expires, skillPageExpiry(record.data));
+    }
+  } catch (error) {
+    if (isCurrentSkillView(signal)) {
+      skillResultsError.value = `刷新评测状态失败，已保留列表。 ${skillErrorText(error)}`;
+    }
+  } finally {
+    if (isCurrentSkillView(signal)) {
+      skillResultsRefreshing.value = false;
+      if (refreshPage) void loadSkillResults();
+      else scheduleSkillRefresh();
+    }
+  }
+}
+function skillPagePending(data: SkillPageResult): boolean {
+  return !!(data.tasks_loading || data.reports_loading || data.items?.some(skill =>
+      SKILL_MODE_KEYS.some(mode => skillModeResult(skill, mode)?.report_loading)));
+}
+
+// 收到目录时先展示真实名称，尚未就绪的模式显示查询中。
+async function readCompleteSkillPage(page: number, signal: AbortSignal, started: number,
+                                     prefetched?: Promise<SkillPageResult | undefined>, keepVisible = false) {
+  let requests = 0;
+  let first = prefetched ? await prefetched : undefined;
+  while (isCurrentSkillView(signal)) {
+    requests++;
+    const data = first ?? await requestSkillPage(page, signal);
+    first = undefined;
+    if (!isCurrentSkillView(signal)) return;
+    if (data.tasks_error) throw new Error(data.tasks_error);
+    if (!skillPagePending(data)) return data;
+    if (!keepVisible && data.items?.length) {
+      skillTotal.value = data.total;
+      skillResults.value = preserveLoadedSkillReports(data.items);
+      updateActiveSkillResult();
+    }
+    if (performance.now() - started >= 12000 || requests >= 10) {
+      throw new Error('本页摘要仍未就绪，请稍后重试。');
+    }
+    const delay = Math.min(100 * 2 ** (requests - 1), 1200);
+    await new Promise<void>(resolve => setTimeout(resolve, delay));
+  }
+  return undefined;
+}
+
+async function loadSkillResults(page = skillPage.value, navigating = false) {
+  if (!isCurrentSkillView(skillViewAbort.signal)) return;
+  const started = performance.now();
+  const key = skillPageKey(page);
+  const seen = navigating ? visitedSkillPage(key) : undefined;
+  const warm = takeSkillPrefetch(key);
+  const freshHistory = seen && seen.expires > Date.now() ? seen : undefined;
+  const ready = warm?.data ?? freshHistory?.data;
+  stopSkillViewRequests(warm?.controller, navigating || key === displayedSkillPage);
+  summaryPollAttempts = 0;
+  lastSkillStatusRefresh = Date.now();
+  if (displayedSkillPage !== key) {
+    displayedSkillPage = key;
+    // 过了刷新时间的历史页仍可立即回显，刷新完成后整体替换。
+    if (!ready) {
+      skillResults.value = seen?.data.items ?? [];
+      if (seen) skillTotal.value = seen.data.total;
+    }
+  }
+  skillRequestedPage = page;
+  skillPage.value = page;
+  skillJumpPage.value = page;
+  const signal = skillViewAbort.signal;
+  const pageSize = skillPageSize.value;
+  skillResultsLoading.value = !ready;
+  skillResultsError.value = '';
+  let loaded = false;
+  try {
+    const response = ready ?? await readCompleteSkillPage(page, signal, started, warm?.promise, !!seen);
+    if (!response || !isCurrentSkillView(signal)) return;
+    const lastPage = Math.max(1, Math.ceil(response.total / pageSize));
+    if (page > lastPage) {
+      await loadSkillResults(lastPage);
+      return;
+    }
+    const expires = warm?.data ? warm.expires : freshHistory?.expires ?? skillPageExpiry(response);
+    skillResults.value = preserveLoadedSkillReports(response.items || []);
+    skillTotal.value = response.total;
+    rememberSkillPage(key, page, { items: skillResults.value, total: response.total }, expires);
+    updateActiveSkillResult();
+    observeSkillResults(skillResults.value);
+    loaded = true;
+  } catch (error) {
+    if (isCurrentSkillView(signal)) {
+      if (skillResults.value.some(item => SKILL_MODE_KEYS.some(mode => {
+        const result = skillModeResult(item, mode);
+        return result?.report_loading || result?.status === 'unknown';
+      }))) skillResults.value = [];
+      const hint = seen && skillResults.value.length ? '刷新失败，当前为上次结果。' : '读取结果失败。';
+      skillResultsError.value = `${hint} ${skillErrorText(error)}`;
+    }
+  } finally {
+    if (isCurrentSkillView(signal)) {
+      skillResultsLoading.value = false;
+      if (loaded) {
+        scheduleSkillRefresh();
+        void prefetchFollowingPages(page, signal);
+      }
+    }
+  }
+}
+function onSkillFilterChange() {
+  discardSkillPrefetch();
+  skillSearchKeyword = skillFilter.keyword.trim();
+  closeSkillDrawer();
+  void loadSkillResults(1);
+}
+function clearSkillFilter() {
+  skillFilter.keyword = '';
+  onSkillFilterChange();
+}
+function goToSkillPage(page: number | string) {
+  const value = Number(page);
+  if (!Number.isInteger(value) || value < 1 || value > skillTotalPages.value || value === skillPage.value) return;
+  closeSkillDrawer();
+  void loadSkillResults(value, true);
+}
+function onSkillPageSizeChange() {
+  discardSkillPrefetch();
+  closeSkillDrawer();
+  void loadSkillResults(1);
+}
+function skillResultKey(skillId: string): string { return JSON.stringify([activeSkillMode.value, skillId]); }
+function selectSkillReportVersion(id: string, version: string) { selectedSkillReportVersions.value[skillResultKey(id)] = version; }
+function selectSkillResultMode(mode: string) {
+  activeSkillMode.value = normalizeSkillMode(mode);
+  if (skillDrawerBody.value) skillDrawerBody.value.scrollTop = 0;
+}
+function openSkillDrawer(skill: SkillEvalSkillResult, mode = 'STATIC') {
+  skillDrawerTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  activeSkill.value = skill; activeSkillMode.value = mode; skillDrawerVisible.value = true; selectedSkillReportVersions.value = {};
+  nextTick(() => skillDrawerPanel.value?.focus());
+}
+function closeSkillDrawer() {
+  stopSkillDetailRetry();
+  skillDetailAbort?.abort();
+  skillDetailAbort = null;
+  skillDetail.value = null;
+  skillDetailLoading.value = false;
+  skillDrawerVisible.value = false; activeSkill.value = null; selectedSkillReportVersions.value = {};
+  skillDrawerTrigger?.focus(); skillDrawerTrigger = null;
+}
+function trapSkillDrawerFocus(event: KeyboardEvent) {
+  const panel = skillDrawerPanel.value; if (!panel) return;
+  const controls = Array.from(panel.querySelectorAll<HTMLElement>('button:not(:disabled), select:not(:disabled), summary, [tabindex="0"]')).filter(element => element.getClientRects().length > 0);
+  const first = controls[0], last = controls[controls.length - 1];
+  if (!first) { event.preventDefault(); panel.focus(); return; }
+  if (event.shiftKey && (document.activeElement === first || document.activeElement === panel)) { event.preventDefault(); last.focus(); }
+  else if (!event.shiftKey && (document.activeElement === last || document.activeElement === panel)) { event.preventDefault(); first.focus(); }
+}
+const activeSkillGlance = computed(() =>
+    activeSkill.value ? skillModeGlance(activeSkill.value, activeSkillMode.value) : []);
+const activeSkillReportKey = computed(() => {
+  const skill = activeSkill.value;
+  const mode = activeSkillMode.value;
+  const result = skill && skillModeResult(skill, mode);
+  if (!skill || result?.status !== 'completed') return '';
+  return JSON.stringify([skill.skill_id, mode, result.external_task_id, result.updated_at, result.version]);
+});
+const skillDetailAttempts = ref(0);
+const detailRetryDelays = [800, 1500, 2500, 4000, 6000, 10000];
+let detailRetryTimer: ReturnType<typeof setTimeout> | undefined;
+function stopSkillDetailRetry() {
+  if (detailRetryTimer !== undefined) clearTimeout(detailRetryTimer);
+  detailRetryTimer = undefined;
+}
+function scheduleSkillDetailRetry(key: string) {
+  stopSkillDetailRetry();
+  const current = skillDetail.value;
+  if (skillDisposed || !key || current?.key !== key || activeSkillReportKey.value !== key
+      || current.result.report_status !== 'pending') return;
+  const delay = detailRetryDelays[Math.min(skillDetailAttempts.value, detailRetryDelays.length - 1)];
+  detailRetryTimer = setTimeout(() => {
+    detailRetryTimer = undefined;
+    if (skillDisposed || activeSkillReportKey.value !== key || !skillDrawerVisible.value) return;
+    if (typeof document !== 'undefined' && document.hidden) {
+      scheduleSkillDetailRetry(key);
+      return;
+    }
+    skillDetailAttempts.value++;
+    void loadActiveSkillReport(true);
+  }, delay);
+}
+async function loadActiveSkillReport(retrying = false) {
+  stopSkillDetailRetry();
+  if (!retrying) skillDetailAttempts.value = 0;
+  skillDetailAbort?.abort();
+  skillDetailAbort = null;
+  if (!retrying) skillDetail.value = null;
+  skillDetailLoading.value = false;
+  const skill = activeSkill.value;
+  const mode = activeSkillMode.value;
+  const source = skill && skillModeResult(skill, mode);
+  const key = activeSkillReportKey.value;
+  if (!skill || !source || !key || skillDisposed) return;
+  // key 包含 Skill、模式、任务 ID、更新时间和版本，仅复用成功的完整报告。
+  const cached = recentSkillDetails.get(key);
+  if (cached && cached.expires > Date.now()) {
+    skillDetail.value = { key, result: cached.result };
+    return;
+  }
+  recentSkillDetails.delete(key);
+
+  const controller = new AbortController();
+  skillDetailAbort = controller;
+  skillDetailLoading.value = true;
+  try {
+    const [item] = await findScopedSkillResults(new Set([skill.skill_id]), skillScopeParams(), controller.signal, {
+      include_reports: true, report_view: 'full', report_mode: mode,
+    });
+    if (controller.signal.aborted || activeSkillReportKey.value !== key) return;
+    const result = item && skillModeResult(item, mode);
+    if (!result) throw new Error('当前 Skill 的评测记录不可用');
+    if (result.report_status === 'ready' && result.report == null) {
+      throw new Error('报告内容与所选模式不匹配，请重试。');
+    }
+    if (hasReadySkillReport(result) && sameSkillTask(result, source) && result.external_task_id) {
+      while (recentSkillDetails.size >= 3) {
+        const oldest = recentSkillDetails.keys().next();
+        if (oldest.done) break;
+        recentSkillDetails.delete(oldest.value);
+      }
+      recentSkillDetails.set(key, { expires: Date.now() + 15000, result });
+    }
+    skillDetail.value = { key, result };
+  } catch (error) {
+    if (!controller.signal.aborted && activeSkillReportKey.value === key) {
+      skillDetail.value = { key, result: { ...source, report: null, report_status: 'error', report_error: skillErrorText(error) } };
+    }
+  } finally {
+    if (skillDetailAbort === controller) {
+      skillDetailAbort = null;
+      skillDetailLoading.value = false;
+      scheduleSkillDetailRetry(key);
+      if (!skillPollTimer) scheduleSkillRefresh();
+    }
+  }
+}
+function retrySkillDetail() {
+  recentSkillDetails.delete(activeSkillReportKey.value);
+  void loadActiveSkillReport();
+}
+watch(activeSkillReportKey, () => void loadActiveSkillReport());
+const activeSkillResult = computed(() => {
+  const skill = activeSkill.value;
+  if (!skill) return null;
+  const summary = skillModeResult(skill, activeSkillMode.value);
+  const detail = skillDetail.value?.key === activeSkillReportKey.value ? skillDetail.value : null;
+  const source = detail?.result ?? summary;
+  const reports = detail && hasReadySkillReport(source)
+      ? skillReportVariants(source?.report, activeSkillMode.value) : [];
+  const selected = selectedSkillReportVersions.value[skillResultKey(skill.skill_id)];
+  const preferred = source?.version?.replace(/^v/i, '');
+  const current = reports.find(report => report.version === selected)
+      || reports.find(report => report.version.replace(/^v/i, '') === preferred)
+      || reports[0];
+  if (detail && source?.report_status === 'ready' && !current) {
+    const result: SkillEvalModeResult = { ...source, report: null, report_status: 'error',
+      report_error: '报告内容与所选模式不匹配，请重试。' };
+    return { reports, reportVersion: '', result };
+  }
+  const status = !detail && source?.report_status === 'ready' ? 'unloaded' : source?.report_status;
+  const result = source ? { ...source, report: current?.report || null, report_status: status ?? source.report_status } : null;
+  return { reports, reportVersion: current?.version || '', result };
+});
+
+function submitSkillEvaluation() {
+  if (skillSubmitting.value || selectingAllSkills.value || !skillScopeValid()) return;
+  if (!skillForm.modes.size) { skillSubmitError.value = '请至少选择一种评测模式。'; return; }
+  const ids = [...skillForm.selected];
+  if (!ids.length) { skillSubmitError.value = '请至少选择一个 Skill。'; return; }
+  discardSkillPrefetch();
+  const context = skillContext, scope = skillScopeParams(), modes = [...skillForm.modes];
+  const creator = props.currentUserId || undefined;
+  skillSubmitting.value = true; skillSubmitError.value = ''; skillObservationNotice.value = '';
+  const payload = { ...scope, skill_ids: ids, modes, creator };
+  // 立即关闭弹窗，任务创建在后台进行，避免等待 createSkillEvaluation 返回。
+  evalModalVisible.value = false; pickerSession++; pickerRequest++; evalTab.value = 'skill';
+  void createSkillEvaluationInBackground(payload, ids, scope, context);
+}
+
+async function createSkillEvaluationInBackground(payload: SkillEvalCreateParams, ids: string[], scope: ReturnType<typeof skillScopeParams>, context: number) {
+  let submitted = false;
+  try {
+    stopPollingSkillResults();
+    // 提交前获取所选维度的来源快照，避免将旧的 completed 当成本次结果。
+    const before = await findScopedSkillResults(new Set(ids), scope, skillAbort.signal);
+    if (context !== skillContext || skillDisposed) return;
+    const snapshots = new Map(before.map(skill => [skill.skill_id, skill]));
+    const res = await kcService.createSkillEvaluation(payload);
+    submitted = true;
+    discardSkillPrefetch();
+    recentSkillDetails.clear();
+    if (context !== skillContext || skillDisposed) return;
+    skillSubmission.value = res;
+    res.items.forEach(skill => Object.keys(skill.modes).forEach(mode => {
+      const previous = snapshots.get(skill.skill_id);
+      const priorResult = previous ? skillModeResult(previous, mode) : null;
+      if (!priorResult || normalizeSkillModeStatus(priorResult.status) === 'unknown') return;
+      (pendingSkillObservations[skill.skill_id] ||= {})[mode] = { before: skillSourceIdentity(priorResult), seen: false, expires: Date.now() + 5 * 60 * 1000 };
+    }));
+  } catch (error) {
+    if (context !== skillContext || skillDisposed) return;
+    const rejected = error && typeof error === 'object' && 'response' in error && (error as any).response?.status === 400;
+    // 弹窗已关闭，错误改在列表页提示，避免提交失败后无反馈。
+    skillObservationNotice.value = rejected ? `提交校验失败：${skillErrorText(error)}` : submitted ? `已收到提交结果，刷新失败：${skillErrorText(error)}` : `未能确认提交结果：${skillErrorText(error)}。若请求超时，请先确认结果再决定是否重试。`;
+  } finally {
+    skillSubmitting.value = false;
+    if (!skillDisposed && context === skillContext) {
+      if (submitted) void loadSkillResults();
+      else scheduleSkillRefresh();
+    }
+  }
+}
+
+interface SkillReportVariant { version: string; report: Record<string, any> }
+function isReportObject(value: any): value is Record<string, any> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+// 实际报告既可能直接返回，也可能包裹在「版本 → trigger/quality/static」内。
+// 只进入当前模式，多个版本分别查看，避免串用其他模式或把版本重复计数。
+function skillReportVariants(raw: any, mode: string, version = '', depth = 0): SkillReportVariant[] {
+  if (depth > 12 || raw === null || raw === undefined) return [];
+  mode = normalizeSkillMode(mode);
+  if (typeof raw === 'string') {
+    const text = raw.replace(/^\uFEFF/, '').trim();
+    try { return skillReportVariants(JSON.parse(text), mode, version, depth + 1); }
+    catch { return [{ version, report: { content: raw } }]; }
+  }
+  if (Array.isArray(raw)) return [{ version, report: { results: raw } }];
+  if (!isReportObject(raw)) return [{ version, report: { content: raw } }];
+  const modeKeys = Object.keys(raw).filter(key => ['STATIC', 'TRIGGER', 'QUALITY'].includes(normalizeSkillMode(key)));
+  if (modeKeys.length) {
+    const key = modeKeys.find(key => normalizeSkillMode(key) === mode);
+    return key ? skillReportVariants(raw[key], mode, version, depth + 1) : [];
+  }
+  const versionKeys = Object.keys(raw).filter(key => /^v?\d+\.\d+(?:\.\d+)*(?:[-+][\w.-]+)?$/i.test(key));
+  if (versionKeys.length) return versionKeys.flatMap(key => skillReportVariants(raw[key], mode, key, depth + 1));
+  // 报告接口可能将版本内容放在 results/report/data 中；外层的零值摘要不能阻止继续读取。
+  for (const key of ['reports', 'report', 'report_data', 'report_json', 'evaluation_result', 'data', 'versions', 'result', 'results']) {
+    const value = raw[key];
+    if (value === null || value === undefined || Array.isArray(value)) continue;
+    if (!isReportObject(value) && !(typeof value === 'string' && /^[\uFEFF\s]*[\[{]/.test(value))) continue;
+    const versionMap = key === 'reports' && Array.isArray(raw.versions) && isReportObject(value) ? value : null;
+    const listedVersions = versionMap
+        ? raw.versions.filter((id: unknown) => typeof id === 'string' && Object.prototype.hasOwnProperty.call(versionMap, id))
+        : [];
+    const variants = versionMap && listedVersions.length
+        ? listedVersions.flatMap((id: string) => skillReportVariants(versionMap[id], mode, id, depth + 1))
+        : skillReportVariants(value, mode, version, depth + 1);
+    const meaningful = variants.filter(item => hasStructuredSkillReport(item.report));
+    if (meaningful.length) return meaningful.map(item => ({ ...item, report: {
+        ...(raw.agent ? { agent: raw.agent } : {}), ...(raw.model ? { model: raw.model } : {}), ...item.report,
+      } }));
+  }
+  return [{ version, report: normalizeSkillReport(raw) }];
+}
+function hasStructuredSkillReport(report: Record<string, any>): boolean {
+  return Array.isArray(report.results)
+      || Object.keys(REPORT_SUMMARY_LABELS).some(key => report[key] !== null && report[key] !== undefined && typeof report[key] !== 'object')
+      || ['dimensions', 'findings', 'improvements', 'scores', 'dimension_scores', 'criteria', 'case_summary', 'dimension_count'].some(key => report[key] !== undefined);
+}
+function normalizeSkillReport(raw: Record<string, any>): Record<string, any> {
+  const report = { ...raw };
+  // 将常见整体指标包裹层展开为当前模式的结构化字段。
+  for (const key of ['summary', 'overall', 'metrics', 'result', 'results']) {
+    const inner = raw[key];
+    if (!isReportObject(inner)) continue;
+    const structured = Object.keys(REPORT_SUMMARY_LABELS).some(field => inner[field] !== undefined)
+        || ['dimensions', 'scores', 'dimension_scores', 'criteria', 'results', 'case_summary', 'dimension_count'].some(field => inner[field] !== undefined);
+    if (!structured) continue;
+    Object.entries(inner).forEach(([field, value]) => { if (report[field] === undefined || field === key) report[field] = value; });
+    if (key === 'results' && !Array.isArray(inner.results)) delete report.results;
+    else if (key !== 'results') delete report[key];
+  }
+  // 详情页省略重复的 D10 通用评分说明。
+  delete report.d10_low_confidence_note;
+  return report;
+}
+// ---- Skill 报告渲染：每项内容归入对应区块，保留证据、零值与未知字段 ----
+const REPORT_SUMMARY_LABELS: Record<string, string> = {
+  grade: '等级', total: '总分', percent: '得分率',
+  positive_trigger_rate: '正触发率', negative_false_trigger_rate: '负向误触发率',
+  accuracy: '准确率', pass_rate: '通过率', total_cost_time: '总耗时',
+  score: '得分', total_cases: '用例总数', passed_cases: '通过用例', failed_cases: '失败用例数',
+  total_score: '总分', overall_score: '整体得分', average_score: '平均分', avg_score: '平均分', max_score: '满分', max: '满分',
+};
+const REPORT_FIELD_LABELS: Record<string, string> = {
+  ...REPORT_SUMMARY_LABELS,
+  name: '名称', title: '标题', label: '名称', description: '描述', content: '内容',
+  message: '信息', issue: '问题', suggestion: '建议', reason: '原因',
+  severity: '严重程度', level: '级别', category: '分类', type: '类型',
+  dimension: '维度', rule: '规则', file: '文件', line: '行号', weight: '权重',
+  status: '状态', query: '输入 / 查询', input: '输入', expected: '期望结果',
+  actual: '实际结果', triggered: '是否触发', passed: '是否通过', pass: '是否通过',
+  result: '结果', output: '输出', case: '用例', case_name: '用例名称',
+  cost_time: '耗时', token: 'Token', value: '内容', detail: '详情', details: '详情',
+  id: 'ID', summary: '评测总结', conclusion: '结论', evidence: '证据',
+  recommendation: '改进建议', max_score: '满分', check: '检查项',
+  agent: '评测 Agent', model: '评测模型', task: '测试任务', case_id: '用例 ID',
+  actual_trigger: '实际触发', expect_trigger: '预期触发', rationale: '评分依据', feedback: '反馈',
+  pattern: '技能形态', confidence: '置信度', model_name: '评测模型', skill_name: 'Skill 名称',
+  spec_source: '评分规范', evaluated_at: '评测时间', gate_blocked: '门禁阻断',
+  raw_score: '调整前得分',
+  adjustment_reason: '调整原因', derivation_reason: '得分推导依据', adjusted_by_precheck: '经预检调整', low_confidence: '低置信度',
+  knowledge_ratio: '知识构成', metric_glossary: '评分说明', dimensions: '维度评分标准',
+  precheck_constraints: '预检信息', consistency_checks: '一致性检查',
+  check_issues: '预检问题', critical_issues: '关键问题',
+  A: '行动框架（A）', E: '独家知识（E）', R: '通用套话（R）',
+  line_count: '正文行数', name_valid: '名称有效', score_caps: '维度得分上限', constraints: '评分约束',
+  heading_count: '标题数量', heading_issues: '标题问题', frontmatter_valid: 'Frontmatter 有效',
+  frontmatter_errors: 'Frontmatter 错误', description_present: '包含描述',
+  issues: '检查问题', references_found: '引用文件', dependencies_found: '依赖项',
+  resource_inventory: '资源清单', files_on_disk_count: '包内文件数', resource_mentions_found: '资源引用',
+  python_dependencies_found: 'Python 依赖', reasons: '原因', path: '路径', source: '来源', kind: '类别',
+};
+interface SkillReportEntry { key: string; label: string; value: string; detail?: string }
+interface ReportCaseSummary {
+  total: number;
+  passed: number;
+  failed: number;
+  scores?: ReturnType<typeof qualityCaseStats>;
+  assertions?: { total: number; passed: number; failed: number; failed_must: number };
+}
+function formatCellValue(value: any): string {
+  if (value === null || value === undefined || value === '') return '—';
+  if (typeof value === 'boolean') return value ? '是' : '否';
+  if (typeof value !== 'object') return String(value);
+  try { return JSON.stringify(value, null, 2); } catch { return String(value); }
+}
+function formatReportValue(key: string, value: any): string {
+  if (key === 'confidence') return ({ H: '高', M: '中', L: '低' } as Record<string, string>)[value] || formatCellValue(value);
+  if (key === 'status' && ['pass', 'fail'].includes(value)) return value === 'pass' ? '通过' : '未通过';
+  if (typeof value === 'boolean' && ['passed', 'pass'].includes(key)) return value ? '通过' : '未通过';
+  if (typeof value === 'boolean' && ['actual_trigger', 'expect_trigger'].includes(key)) return value ? '触发' : '不触发';
+  if (key === 'type' && value === 'positive') return '正向用例';
+  if (key === 'type' && value === 'negative') return '负向用例';
+  if (typeof value === 'string' && ['percent', 'positive_trigger_rate', 'negative_false_trigger_rate', 'accuracy', 'pass_rate'].includes(key)) {
+    const fraction = value.trim().match(/^(\d+)\s*\/\s*(\d+)$/);
+    if (fraction) return Number(fraction[2]) > 0 ? `${(Number(fraction[1]) / Number(fraction[2]) * 100).toFixed(2)}%（${fraction[1]}/${fraction[2]}）` : `—（${fraction[1]}/${fraction[2]}）`;
+  }
+  if (typeof value !== 'number' || !Number.isFinite(value)) return formatCellValue(value);
+  if (['percent', 'positive_trigger_rate', 'negative_false_trigger_rate', 'accuracy', 'pass_rate'].includes(key)) {
+    return (value >= 0 && value <= 1 ? value * 100 : value).toFixed(1) + '%';
+  }
+  if (key === 'total_cost_time' && value >= 0) {
+    const seconds = Math.round(value);
+    return `${Math.floor(seconds / 60)}分${seconds % 60}秒`;
+  }
+  return String(value);
+}
+function reportFieldLabel(key: string): string { return REPORT_FIELD_LABELS[key] || key; }
+function hasReportValue(value: any): boolean {
+  if (value === null || value === undefined || value === '') return false;
+  if (Array.isArray(value)) return value.some(hasReportValue);
+  if (isReportObject(value)) return Object.values(value).some(hasReportValue);
+  return true;
+}
+function reportObjectEntries(obj: any, exclude: string[] = []): SkillReportEntry[] {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return [];
+  return Object.keys(obj)
+      .filter(key => !exclude.includes(key) && hasReportValue(obj[key]))
+      .map(key => ({ key, label: reportFieldLabel(key), value: formatReportValue(key, obj[key]) }));
+}
+function reportSummaryEntries(report: Record<string, any> | null, mode = ''): SkillReportEntry[] {
+  if (!report) return [];
+  const priority: Record<string, string[]> = {
+    STATIC: ['total', 'max', 'grade', 'percent', 'score'],
+    TRIGGER: ['passed_cases', 'pass_rate', 'total_cases', 'positive_trigger_rate', 'negative_false_trigger_rate', 'accuracy'],
+    QUALITY: ['score', 'overall_score', 'total_score', 'total', 'average_score', 'avg_score', 'grade', 'percent', 'pass_rate'],
+  };
+  const caseStats = mode === 'TRIGGER' ? triggerCaseStats(report) : null;
+  const derived = caseStats?.available ? triggerStatsEntries(caseStats) : [];
+  const scoreKeys = ['total', 'total_score', 'overall_score', 'score'];
+  const maximum = [report.max_score, report.max].map(finiteScore).find(value => value !== null && value > 0) ?? null;
+  const hasScoreFraction = maximum !== null && scoreKeys.some(key => finiteScore(report[key]) !== null);
+  const entries = [...new Set([...(priority[mode] || []), ...Object.keys(REPORT_SUMMARY_LABELS)])]
+      .filter(key => !(mode === 'QUALITY' && key === 'total_cost_time') && !(hasScoreFraction && ['max', 'max_score'].includes(key)) && report[key] !== undefined && report[key] !== null && typeof report[key] !== 'object' && !derived.some(entry => entry.key === key))
+      .map(key => {
+        const score = finiteScore(report[key]), totalCases = finiteScore(report.total_cases);
+        const value = hasScoreFraction && scoreKeys.includes(key) && score !== null
+            ? `${formatScore(score)} / ${formatScore(maximum!)}`
+            : key === 'passed_cases' && score !== null && totalCases !== null
+                ? `${formatScore(score)} / ${formatScore(totalCases)}` : formatReportValue(key, report[key]);
+        return { key, label: REPORT_SUMMARY_LABELS[key], value };
+      });
+  if (mode === 'QUALITY') {
+    const summary = qualitySummaryEntries(report);
+    summary.forEach(entry => { const index = entries.findIndex(item => item.key === entry.key); if (index >= 0) entries.splice(index, 1); });
+    entries.push(...summary);
+    const dimensionCount = report.dimension_count ?? reportDimensions(report).length;
+    if (dimensionCount) entries.push({ key: 'dimension_count', label: '评分维度', value: String(dimensionCount) });
+  }
+  return [...derived, ...entries].filter(entry => mode !== 'TRIGGER' || entry.key !== 'failed_cases').map(entry => {
+    // 百分比和计数分别排版，避免「90.00%（9/10）」在窄卡片中随意断行。
+    const rate = entry.value.match(/^\s*(\d+(?:\.\d+)?%|—)\s*[（(]\s*(\d+\s*\/\s*\d+)\s*[）)]\s*$/);
+    return rate ? { ...entry, value: rate[1], detail: rate[2].replace(/\s/g, '') } : entry;
+  });
+}
+function reportCases(report: Record<string, any> | null): Record<string, any>[] {
+  return Array.isArray(report?.results) ? report.results.filter(isReportObject) : [];
+}
+function triggerCaseStats(report: Record<string, any> | null) {
+  const cases = reportCases(report);
+  const summary = report?.case_summary as ReportCaseSummary | undefined;
+  const hasCases = Array.isArray(report?.results);
+  const count = (key: string) => { const value = finiteScore(report?.[key]); return value !== null && Number.isInteger(value) && value >= 0 ? value : 0; };
+  const passed = summary?.passed ?? (hasCases ? cases.filter(item => item.passed === true).length : count('passed_cases'));
+  const failed = summary?.failed ?? (hasCases ? cases.filter(item => item.passed === false).length : count('failed_cases'));
+  const judged = passed + failed;
+  const total = summary?.total ?? (hasCases ? report!.results.length : Math.max(count('total_cases'), judged));
+  const groups = [{ type: 'positive', label: '正向用例' }, { type: 'negative', label: '负向用例' }].map(group => {
+    const items = cases.filter(item => item.type === group.type);
+    return { ...group, total: items.length, passed: items.filter(item => item.passed === true).length };
+  }).filter(group => group.total);
+  const available = Boolean(summary) || hasCases || ['passed_cases', 'failed_cases', 'total_cases'].some(key => finiteScore(report?.[key]) !== null);
+  return { total, passed, failed, available, unknown: total - judged,
+    rate: judged ? passed / judged : null, groups };
+}
+function triggerStatsEntries(stats: ReturnType<typeof triggerCaseStats>): SkillReportEntry[] {
+  const entries = [
+    { key: 'passed_cases', label: '通过用例', value: stats.available ? `${stats.passed} / ${stats.total}` : '—' },
+    { key: 'failed_cases', label: '未通过用例', value: stats.available ? String(stats.failed) : '—' },
+    { key: 'pass_rate', label: '通过率', value: stats.rate === null ? '—' : `${(stats.rate * 100).toFixed(2)}%` },
+    { key: 'total_cases', label: '用例总数', value: stats.available ? String(stats.total) : '—' },
+  ];
+  if (stats.unknown) entries.push({ key: 'unknown_cases', label: '未判定用例', value: String(stats.unknown) });
+  return entries;
+}
+function finiteScore(value: any): number | null {
+  if (typeof value === 'string' && !/^[-+]?\d+(?:\.\d+)?$/.test(value.trim())) return null;
+  if (typeof value !== 'string' && typeof value !== 'number') return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+function formatScore(score: number): string { return String(Number(score.toFixed(2))); }
+function qualityOverallScore(report: Record<string, any> | null): number | null {
+  for (const key of ['score', 'overall_score', 'total_score', 'total', 'average_score', 'avg_score']) {
+    const score = finiteScore(report?.[key]);
+    if (score !== null) return score;
+  }
+  return null;
+}
+function qualityCaseStats(report: Record<string, any> | null) {
+  const scores = reportCases(report).map(item => finiteScore(item.score ?? item.overall_score ?? item.total_score ?? item.result?.score)).filter((score): score is number => score !== null);
+  return { count: scores.length, average: scores.length ? scores.reduce((sum, score) => sum + score, 0) / scores.length : null,
+    minimum: scores.length ? scores.reduce((min, score) => Math.min(min, score)) : null,
+    maximum: scores.length ? scores.reduce((max, score) => Math.max(max, score)) : null };
+}
+function assertionVerdict(value: any): string {
+  const verdict = String(value || '').trim().toLowerCase();
+  return verdict === 'pass' ? 'pass' : verdict === 'fail' ? 'fail' : 'unknown';
+}
+function qualitySummaryEntries(report: Record<string, any> | null): SkillReportEntry[] {
+  const summary = report?.case_summary as ReportCaseSummary | undefined;
+  if (!summary && !Array.isArray(report?.results)) return [];
+  const scores = summary?.scores ?? qualityCaseStats(report);
+  const stats = triggerCaseStats(report);
+  const assertions = summary?.assertions ? [] : reportCases(report)
+      .flatMap(item => Array.isArray(item.assertions) ? item.assertions.filter(isReportObject) : []);
+  const totalAssertions = summary?.assertions?.total ?? assertions.length;
+  const passedAssertions = summary?.assertions?.passed ?? assertions.filter(item => assertionVerdict(item.verdict) === 'pass').length;
+  const failedAssertions = summary?.assertions?.failed ?? assertions.filter(item => assertionVerdict(item.verdict) === 'fail').length;
+  const failedMust = summary?.assertions?.failed_must ?? assertions.filter(item => String(item.priority).toLowerCase() === 'must' && assertionVerdict(item.verdict) === 'fail').length;
+  const entries: SkillReportEntry[] = [];
+  if (scores.count) entries.push({ key: 'average_case_score', label: '用例平均分', value: formatScore(scores.average!) });
+  entries.push(...triggerStatsEntries(stats));
+  if (scores.count) entries.push(
+      { key: 'scored_cases', label: '评分用例数', value: String(scores.count) },
+      { key: 'minimum_case_score', label: '用例最低分', value: formatScore(scores.minimum!) },
+      { key: 'maximum_case_score', label: '用例最高分', value: formatScore(scores.maximum!) },
+  );
+  if (totalAssertions) entries.push(
+      { key: 'assertions_passed', label: '检查点通过', value: `${passedAssertions} / ${totalAssertions}` },
+      { key: 'assertions_failed', label: '检查点未通过', value: String(failedAssertions) },
+      { key: 'must_failed', label: '必须检查点未通过', value: String(failedMust) },
+  );
+  return entries;
+}
+function triggerResultRows(report: Record<string, any> | null) {
+  return reportCollectionItems(report, 'results').map(row => {
+    const item = isReportObject(report?.results?.[row.index]) ? report!.results[row.index] : {};
+    const titleKey = ['task', 'query', 'input', 'case_name', 'title', 'name'].find(key => hasReportValue(item[key]));
+    const verdict = item.passed === true ? 'pass' : item.passed === false ? 'fail' : 'unknown';
+    return { index: row.index, title: titleKey ? formatCellValue(item[titleKey]) : row.title,
+      type: formatReportValue('type', item.type), expected: formatReportValue('expect_trigger', item.expect_trigger),
+      actual: formatReportValue('actual_trigger', item.actual_trigger), verdict,
+      verdictLabel: verdict === 'pass' ? '通过' : verdict === 'fail' ? '未通过' : '未判定',
+      fields: row.entries.filter(entry => ![titleKey, 'type', 'expect_trigger', 'actual_trigger', 'passed'].includes(entry.key)) };
+  });
+}
+function qualityResultRows(report: Record<string, any> | null) {
+  return reportCases(report).map((item, index) => {
+    const assertions = (Array.isArray(item.assertions) ? item.assertions : []).filter(isReportObject).map((assertion: Record<string, any>) => {
+      const verdict = assertionVerdict(assertion.verdict);
+      return { verdict, verdictLabel: verdict === 'pass' ? '通过' : verdict === 'fail' ? '未通过' : '未判定',
+        priority: ({ must: '必须', should: '建议' } as Record<string, string>)[String(assertion.priority).toLowerCase()] || formatCellValue(assertion.priority),
+        checkPoint: formatCellValue(assertion.check_point ?? assertion.item_id), reason: assertion.reason ? formatCellValue(assertion.reason) : '',
+        confidence: finiteScore(assertion.confidence), evidenceTurn: finiteScore(assertion.evidence_turn_index) };
+    });
+    const fields = [
+      { key: 'expect', label: '预期结果', value: item.expect ?? item.expected },
+      { key: 'output', label: '实际输出', value: item.output ?? item.actual },
+      { key: 'reason', label: '评分依据', value: item.reason },
+    ].filter(field => field.value !== null && field.value !== undefined && field.value !== '').map(field => ({ ...field, value: formatCellValue(field.value) }));
+    const score = finiteScore(item.score ?? item.overall_score ?? item.total_score ?? item.result?.score);
+    const verdict = item.passed === true ? 'pass' : item.passed === false ? 'fail' : 'unknown';
+    const duration = finiteScore(item.cost_time);
+    const expectItems = (Array.isArray(item.expect_items) ? item.expect_items : []).map((point: any) => formatCellValue(isReportObject(point) ? point.check_point : point));
+    return { index, title: formatCellValue(item.task || item.case_name || item.title || item.name || item.case_id || '未命名测试任务'),
+      score: score === null ? '—' : formatScore(score), verdict, verdictLabel: verdict === 'pass' ? '通过' : verdict === 'fail' ? '未通过' : '未判定',
+      assertionSummary: assertions.length ? `${assertions.filter((assertion: { verdict: string }) => assertion.verdict === 'pass').length} / ${assertions.length}` : '—',
+      assertions, fields, expectItems, caseId: item.case_id ? String(item.case_id) : '', duration: duration === null ? '' : `${formatScore(duration)} 秒`,
+      hasDetails: Boolean(item.case_id || duration !== null || fields.length || assertions.length || expectItems.length) };
+  });
+}
+const REPORT_GROUPS = [
+  { key: 'critical_issues', label: '关键问题' },
+  { key: 'findings', label: '问题发现' },
+  { key: 'check_issues', label: '预检问题' },
+  { key: 'results', label: '用例 / 结果明细' },
+  { key: 'improvements', label: '改进建议' },
+];
+const REPORT_SUPPLEMENT_GROUPS = [
+  { key: 'knowledge_ratio', label: '知识构成' },
+  { key: 'precheck_constraints', label: '预检信息' },
+  { key: 'consistency_checks', label: '一致性检查' },
+  { key: 'metric_glossary', label: '评分说明' },
+];
+const REPORT_NESTED_KEYS = ['dimensions', 'scores', 'dimension_scores', 'criteria', 'top3_improvements',
+  ...REPORT_GROUPS.map(group => group.key), ...REPORT_SUPPLEMENT_GROUPS.map(group => group.key)];
+function reportExtraEntries(report: Record<string, any> | null): SkillReportEntry[] {
+  return reportObjectEntries(report, [...Object.keys(REPORT_SUMMARY_LABELS), ...REPORT_NESTED_KEYS]).filter(entry => typeof report?.[entry.key] !== 'object');
+}
+function reportAdditionalEntries(report: Record<string, any> | null): SkillReportEntry[] {
+  const fields = Object.fromEntries(Object.entries(report || {})
+      .filter(([key, value]) => !REPORT_NESTED_KEYS.includes(key) && typeof value === 'object'));
+  return reportDetailEntries(fields);
+}
+// 嵌套检查结果展开为有名称的字段；空容器不占位，0 和 false 仍显示。
+function reportDetailEntries(value: any, path: string[] = []): SkillReportEntry[] {
+  if (!hasReportValue(value)) return [];
+  if (Array.isArray(value)) {
+    if (value.every(item => !isReportObject(item) && !Array.isArray(item))) {
+      return [{ key: JSON.stringify(path), label: path.map(reportFieldLabel).join(' · '),
+        value: value.filter(hasReportValue).map(item => formatCellValue(item)).join('\n') }];
+    }
+    return value.flatMap((item, index) => reportDetailEntries(item, [...path, String(index + 1)]));
+  }
+  if (isReportObject(value)) return Object.entries(value).flatMap(([key, item]) => reportDetailEntries(item, [...path, key]));
+  return [{ key: JSON.stringify(path), label: path.map(reportFieldLabel).join(' · '), value: formatReportValue(path[path.length - 1] || '', value) }];
+}
+function reportSupplementSections(report: Record<string, any> | null) {
+  return REPORT_SUPPLEMENT_GROUPS.map(group => {
+    const raw = report?.[group.key];
+    if (group.key === 'knowledge_ratio' && isReportObject(raw)) {
+      return { ...group, entries: Object.entries(raw).filter(([, value]) => hasReportValue(value)).map(([key, value]) => {
+          const ratio = finiteScore(value);
+          return { key, label: reportFieldLabel(key), value: ratio !== null && ratio >= 0 && ratio <= 1 ? `${formatScore(ratio * 100)}%` : formatCellValue(value) };
+        }) };
+    }
+    const fields = isReportObject(raw) ? { ...raw } : raw;
+    if (isReportObject(fields) && group.key === 'precheck_constraints') {
+      if (fields.name === report?.skill_name) delete fields.name;
+      if (fields.description === report?.description) delete fields.description;
+    }
+    if (isReportObject(fields) && group.key === 'metric_glossary' && isReportObject(fields.dimensions)) {
+      const shown = new Set(reportDimensions(report).map(dimension => dimension.id));
+      fields.dimensions = Object.fromEntries(Object.entries(fields.dimensions).filter(([id]) => !shown.has(id)));
+    }
+    return { ...group, entries: reportDetailEntries(fields) };
+  }).filter(group => group.entries.length);
+}
+function reportCollectionItems(report: Record<string, any> | null, key: string) {
+  const value = report?.[key];
+  const items: any[] = value === null || value === undefined || value === '' ? [] : Array.isArray(value) ? value : [value];
+  // 字符串形式的关键问题若已作为 finding 的正文展示，无需再列一遍。
+  const findingTexts = new Set(reportCollectionTexts(report?.findings));
+  return items.map((item, index) => ({ item, index }))
+      .filter(({ item }) => key !== 'critical_issues' || typeof item !== 'string' || !findingTexts.has(item.trim()))
+      .map(({ item, index }) => {
+        const object = isReportObject(item);
+        const entries = object ? reportObjectEntries(item) : [{ key: 'value', label: '内容', value: formatCellValue(item) }];
+        const titleKey = object ? ['title', 'case_name', 'task', 'name', 'issue', 'description', 'suggestion', 'message', 'content'].find(key => hasReportValue(item[key])) : 'value';
+        const title = object ? (titleKey ? item[titleKey] : undefined) : item;
+        return { index, entries, titleKey, title: formatCellValue(title ?? `第 ${index + 1} 条`) };
+      });
+}
+function reportGroups(report: Record<string, any> | null, mode = '') {
+  return REPORT_GROUPS.filter(group => group.key !== 'improvements' && !(['QUALITY', 'TRIGGER'].includes(mode) && group.key === 'results'))
+      .map(group => ({ ...group, items: reportCollectionItems(report, group.key).map(({ index, title, titleKey, entries }) => ({
+          index, title, fields: entries.filter(entry => entry.key !== titleKey),
+        })) })).filter(group => group.items.length);
+}
+function reportImprovementActions(report: Record<string, any> | null): string[] {
+  const actions = [report?.improvements, report?.top3_improvements].flatMap(raw => {
+    const items = Array.isArray(raw) ? raw : raw === null || raw === undefined ? [] : [raw];
+    return items.map((item: any) => typeof item === 'string' ? item : isReportObject(item) ? item.action ?? item.suggestion ?? item.content ?? item.description : null);
+  }).filter((action: any): action is string => typeof action === 'string' && !!action.trim()).map(action => action.trim());
+  return [...new Set(actions)];
+}
+function reportCollectionTexts(raw: any): string[] {
+  const items = Array.isArray(raw) ? raw : raw === null || raw === undefined ? [] : [raw];
+  return items.flatMap(item => {
+    if (typeof item === 'string') return [item.trim()];
+    if (!isReportObject(item)) return [];
+    return [item.message, item.issue, item.description, item.content].filter((text): text is string => typeof text === 'string').map(text => text.trim());
+  });
+}
+interface SkillReportDimension {
+  id: string;
+  name: string;
+  score: string;
+  extra: SkillReportEntry[];
+  raw: Record<string, any> | null;
+}
+function reportDimensions(report: Record<string, any> | null): SkillReportDimension[] {
+  const raw = report?.dimensions ?? report?.dimension_scores ?? report?.scores ?? report?.criteria;
+  const items: any[] = Array.isArray(raw) ? raw : raw && typeof raw === 'object'
+      ? Object.entries(raw as Record<string, any>).map(([name, value]) => value && typeof value === 'object' && !Array.isArray(value) ? { ...value, id: value.id || name, name: value.name || name } : { id: name, name, value }) : [];
+  return items.map(dimension => {
+    if (!dimension || typeof dimension !== 'object' || Array.isArray(dimension)) {
+      return { id: '', name: formatCellValue(dimension), score: '—', extra: [], raw: null };
+    }
+    const id = String(dimension.id || dimension.dimension || dimension.name || '');
+    const scoringGuide = report?.metric_glossary?.dimensions?.[id];
+    const rawScore = finiteScore(dimension.raw_score);
+    const repeatedScore = rawScore !== null && rawScore === finiteScore(dimension.score ?? dimension.value);
+    return {
+      id: dimension.id || dimension.dimension || hasReportValue(scoringGuide) ? id : '',
+      name: reportFieldLabel(String(dimension.name || dimension.dimension || dimension.label || dimension.title || '未命名维度')),
+      score: dimension.max !== undefined || dimension.max_score !== undefined
+          ? `${formatCellValue(dimension.score ?? dimension.value)} / ${formatCellValue(dimension.max ?? dimension.max_score)}` : formatCellValue(dimension.score ?? dimension.value),
+      extra: [
+        ...(hasReportValue(scoringGuide) ? [{ key: 'scoring_guide', label: '评分标准', value: formatCellValue(scoringGuide) }] : []),
+        ...reportObjectEntries(dimension, ['id', 'name', 'dimension', 'label', 'title', 'score', 'value', 'max', 'max_score',
+          ...(repeatedScore ? ['raw_score'] : []), 'top3_improvements', ...REPORT_GROUPS.map(group => group.key)]),
+      ],
+      raw: dimension,
+    };
+  });
+}
+const REPORT_PRIMARY_METRICS: Record<string, string[][]> = {
+  STATIC: [['total', 'total_score', 'overall_score', 'score'], ['grade'], ['percent']],
+  TRIGGER: [['passed_cases'], ['pass_rate', 'accuracy'], ['positive_trigger_rate'], ['negative_false_trigger_rate']],
+  QUALITY: [['score', 'overall_score', 'total_score', 'total', 'average_score', 'avg_score', 'average_case_score'], ['passed_cases'], ['pass_rate'], ['assertions_passed']],
+};
+const REPORT_OVERVIEW_KEYS = new Set(['summary', 'conclusion', 'gate_blocked', 'content']);
+const activeSkillReport = computed(() => {
+  const report = activeSkillResult.value?.result?.report;
+  if (!report) return null;
+  const mode = activeSkillMode.value;
+  const metrics = reportSummaryEntries(report, mode);
+  const primary = (REPORT_PRIMARY_METRICS[mode] || []).flatMap(keys => {
+    const metric = keys.map(key => metrics.find(entry => entry.key === key)).find(entry => entry !== undefined);
+    return metric ? [metric] : [];
+  });
+  const primaryMetrics = primary.length ? primary : metrics.slice(0, 4);
+  const otherMetrics = metrics.filter(entry => !primaryMetrics.includes(entry));
+  const extra = reportExtraEntries(report);
+  const notes = extra.filter(entry => REPORT_OVERVIEW_KEYS.has(entry.key));
+  const triggerStats = mode === 'TRIGGER' ? triggerCaseStats(report) : null;
+  const triggerCases = mode === 'TRIGGER' ? triggerResultRows(report) : [];
+  const qualityCases = mode === 'QUALITY' ? qualityResultRows(report) : [];
+  const dimensions = reportDimensions(report).map(dimension => {
+    const groups = reportGroups(dimension.raw);
+    const actions = reportImprovementActions(dimension.raw);
+    const title = dimension.id && dimension.id !== dimension.name ? `${dimension.id} ${dimension.name}` : dimension.name;
+    return { ...dimension, title, groups, actions, hasDetails: Boolean(dimension.extra.length || groups.length || actions.length) };
+  });
+  const groups = reportGroups(report, triggerCases.length || qualityCases.length ? mode : '');
+  const actions = reportImprovementActions(report);
+  const supplements = [
+    { key: 'metadata', label: '报告信息', entries: extra.filter(entry => !REPORT_OVERVIEW_KEYS.has(entry.key)) },
+    ...reportSupplementSections(report),
+    { key: 'additional', label: '其他字段', entries: reportAdditionalEntries(report) },
+  ].filter(section => section.entries.length);
+  const hasMainContent = Boolean(metrics.length || notes.length || triggerCases.length || qualityCases.length || dimensions.length || groups.length || actions.length);
+  return { primaryMetrics, otherMetrics, notes, triggerStats, triggerCases, qualityCases, dimensions, groups, actions, supplements, hasMainContent };
+});
+function switchEvalTab(tab: EvalTab) {
+  if (tab === 'skill' && evalTab.value === 'skill' && skillResultsLoading.value) return;
+  evalTab.value = tab;
+  if (tab === 'skill') { void loadSkillModes(); void loadSkillResults(); }
+  else { stopSkillViewRequests(); closeSkillDrawer(); loadEvalData(); void loadEvalOverviewStats(); }
+}
+function openEvalModal() {
+  if (skillSubmitting.value) return;
+  pickerSession++; pickerRequest++; selectingAllSkills.value = false;
+  evalForm.taskName = ''; evalForm.taskType = evalTab.value === 'skill' ? 'skill' : '';
+  evalForm.taskSource = ''; evalForm.modes = new Set<string>(['baseline', 'full']); evalForm.hasReflow = false;
+  skillForm.modes = new Set<string>(['STATIC']); skillForm.selected = new Set<string>(); skillForm.keyword = '';
+  skillListPage.value = 1; evaluableSkills.value = []; skillListTotal.value = 0; skillListLoading.value = false; skillListError.value = ''; skillSubmitError.value = '';
+  evalModalVisible.value = true;
+  if (evalTab.value === 'skill') { void loadSkillModes(); void loadEvaluableSkills(); }
+}
+function closeEvalModal() {
+  evalModalVisible.value = false; pickerSession++; pickerRequest++; selectingAllSkills.value = false;
+}
+function isModeChecked(key: string) {
+  return evalForm.modes.has(key);
+}
