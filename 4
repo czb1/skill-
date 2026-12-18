@@ -1,0 +1,862 @@
+ <!-- Skill评测：评测模式 + Skill 勾选 -->
+          <fieldset v-if="evalForm.taskType === 'skill'" class="skill-modal-fieldset" :disabled="skillSubmitting">
+            <fieldset class="skill-modal-mode-field">
+              <legend class="skill-modal-field-label">选择评测模式 <span class="skill-modal-field-hint">可多选</span></legend>
+              <div class="skill-modal-mode-list">
+                <label
+                    v-for="mode in skillEvalModes"
+                    :key="mode.key"
+                    class="eval-mode-item"
+                    :class="[skillModeClass(mode.key), { active: skillForm.modes.has(mode.key) }]"
+                >
+                  <input
+                      type="checkbox"
+                      :checked="skillForm.modes.has(mode.key)"
+                      @change="toggleSkillMode(mode.key)"
+                  />
+                  <span class="eval-mode-label">{{ mode.label }}</span>
+                </label>
+              </div>
+            </fieldset>
+
+            <div>
+              <div class="skill-modal-picker-heading">
+                <span class="skill-modal-field-label">选择 Skill</span>
+                <span class="skill-selected-count">已选 {{ skillForm.selected.size }} 个</span>
+              </div>
+              <div class="skill-picker">
+                <div class="skill-picker-search">
+                  <input
+                      v-model="skillForm.keyword"
+                      class="eval-mr-input"
+                      placeholder="按 Skill 名称 / 描述搜索"
+                      @keyup.enter="searchEvaluableSkills"
+                  />
+                  <button type="button" class="skill-picker-search-btn" @click="searchEvaluableSkills">搜索</button>
+                </div>
+                <div v-if="evaluableSkills.length" class="skill-picker-toolbar">
+                  <div class="skill-picker-toolbar-left">
+                    <label class="skill-picker-select-all">
+                      <input
+                          type="checkbox"
+                          :checked="allCurrentPageSelected"
+                          :indeterminate.prop="someCurrentPageSelected && !allCurrentPageSelected"
+                          @change="toggleSelectAllCurrentPage"
+                      />
+                      <span>全选当前页（{{ evaluableSkills.length }} 个）</span>
+                    </label>
+                    <button
+                        type="button"
+                        class="skill-picker-select-all-btn"
+                        :disabled="selectingAllSkills"
+                        @click="selectAllSkills"
+                    >{{ selectingAllSkills ? '全选中…' : `全选所有（共 ${skillListTotal} 个）` }}</button>
+                  </div>
+                  <button
+                      v-if="skillForm.selected.size"
+                      type="button"
+                      class="skill-picker-clear"
+                      @click="clearSelectedSkills"
+                  >清空已选</button>
+                </div>
+                <div class="skill-picker-list">
+                  <p v-if="skillListLoading" class="skill-picker-state">正在加载可评测 Skill…</p>
+                  <p v-else-if="skillListError" class="skill-picker-state is-error">
+                    {{ skillListError }}
+                    <button type="button" @click="loadEvaluableSkills">重试</button>
+                  </p>
+                  <p v-else-if="!evaluableSkills.length" class="skill-picker-state">当前范围暂无可评测 Skill</p>
+                  <label
+                      v-for="s in evaluableSkills"
+                      :key="s.skill_id"
+                      class="skill-pick-item"
+                      :class="{ active: skillForm.selected.has(s.skill_id) }"
+                  >
+                    <input
+                        type="checkbox"
+                        :checked="skillForm.selected.has(s.skill_id)"
+                        @change="toggleSkillSelect(s.skill_id)"
+                    />
+                    <span class="skill-pick-main">
+                      <span class="skill-pick-name">{{ s.name || s.skill_name || '未命名 Skill' }}</span>
+                      <span class="skill-pick-desc">{{ s.description || '—' }}</span>
+                      <span class="skill-pick-meta">
+                        <span v-if="s.level1 || s.level2">{{ [s.level1, s.level2].filter(Boolean).join(' / ') }}</span>
+                        <span v-if="s.version">{{ s.version }}</span>
+                        <span v-if="s.status">{{ s.status }}</span>
+                      </span>
+                    </span>
+                  </label>
+                </div>
+                <div v-if="skillListTotal > 0" class="skill-picker-pager">
+                  <button type="button" :disabled="skillListPage <= 1" @click="goSkillListPage(skillListPage - 1)">上一页</button>
+                  <span>{{ skillListPage }} / {{ skillListTotalPages }}（共 {{ skillListTotal }} 个）</span>
+                  <button type="button" :disabled="skillListPage >= skillListTotalPages" @click="goSkillListPage(skillListPage + 1)">下一页</button>
+                </div>
+              </div>
+            </div>
+            <p v-if="skillSubmitError" class="eval-modal-error" role="alert">{{ skillSubmitError }}</p>
+          </fieldset>
+
+          <!-- 是否生成知识改进意见并回流（建设中，默认不勾选且不可用；仅在选择任务类型后显示） -->
+          <div v-if="evalForm.taskType && evalForm.taskType !== 'skill'" class="eval-modal-field">
+            <label class="eval-modal-label">是否生成知识改进意见并回流</label>
+            <div class="eval-mode-list">
+              <label class="eval-mode-item disabled reflow-disabled">
+                <input
+                    type="checkbox"
+                    v-model="evalForm.hasReflow"
+                    disabled
+                />
+                <span class="eval-mode-label">生成知识改进意见并回流</span>
+                <span class="eval-mode-tag">建设中</span>
+              </label>
+            </div>
+          </div>
+        </div>
+        <div class="eval-modal-foot">
+          <button class="eval-modal-btn cancel" @click="closeEvalModal">取消</button>
+          <button class="eval-modal-btn confirm" :disabled="skillSubmitting || selectingAllSkills || evalSubmitting" @click="submitEvalTask">{{ skillSubmitting ? '提交中…' : (evalSubmitting ? '评测创建中...' : '开始评测') }}</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+<script lang="ts" setup>
+import { ref, shallowRef, reactive, computed, watch, nextTick, onBeforeUnmount, onMounted } from 'vue';
+import { use } from 'echarts/core';
+import { BarChart } from 'echarts/charts';
+import { GridComponent, TooltipComponent } from 'echarts/components';
+import { CanvasRenderer } from 'echarts/renderers';
+import VChart from 'vue-echarts';
+import kcService from '@/server/service/knowledgeCenterService';
+import KnowledgeTraceWorkbench from './KnowledgeTraceWorkbench.vue';
+import { vColResize } from '@/directives/colResize';
+import type {
+  EvalRow as ApiEvalRow,
+  EvalMetricRow,
+  EvalDiffRow,
+  EvalReflowDetail,
+  SkillEvalSkillItem,
+  SkillEvalCreateResult,
+  SkillEvalCreateParams,
+  SkillEvalSkillResult,
+  SkillEvalModeResult as ApiSkillEvalModeResult,
+  EvalSceneAvgMetric,
+} from '@/server/service/knowledgeCenterService';
+
+type SkillEvalModeResult = ApiSkillEvalModeResult & { report_loading?: boolean };
+
+use([BarChart, GridComponent, TooltipComponent, CanvasRenderer]);
+
+// ============== 总览看板（各知识类型增益 / 知识回流增益比率） ==============
+const improveVerifyStats = ref({ passed: 0, failed: 0 });
+
+// 四类知识增益指标定义：场景 key 对应 t_eval_metric.scene
+const GAIN_SCENES: { scene: string; label: string; desc: string }[] = [
+  { scene: 'full', label: '全量知识增益', desc: '引入全量知识后，SDD开发功能覆盖率提升。' },
+  { scene: 'product_knowledge', label: '产业知识增益', desc: '引入产业知识后，SDD开发功能覆盖率提升。' },
+  { scene: 'work_knowledge', label: '作业知识增益', desc: '引入作业知识后，SDD开发功能覆盖率提升。' },
+  { scene: 'field_knowledge', label: '领域知识增益', desc: '引入领域知识后，SDD开发功能覆盖率提升。' },
+];
+// 各增益指标的运行时数据：增益值（pp）、无知识基准覆盖率均值、该场景自身覆盖率均值（hover 展示用）
+const evalGainMetrics = ref(GAIN_SCENES.map(s => ({ ...s, gain: 0, base: 0, selfAvg: 0 })));
+// 回流增益比率 hover：改进前（before_improved）/ 改进后（improved）覆盖率均值
+const reflowGainDetail = ref({ before: 0, after: 0, has: false });
+
+// 带符号的百分点格式化：正数前加 +，负数保留自带 -，0 不加号
+function fmtSignedPct(val: number | null | undefined): string {
+  if (val === null || val === undefined || Number.isNaN(val)) return '—';
+  const v = Number(val);
+  if (v > 0) return '+' + v.toFixed(1);
+  return v.toFixed(1);
+}
+
+// 知识回流增益比率（%），分母为 passed+failed，无数据时显示 —
+const verifyPassRatePct = computed(() => {
+  const total = improveVerifyStats.value.passed + improveVerifyStats.value.failed;
+  if (total <= 0) return '—';
+  return `${Math.round((improveVerifyStats.value.passed / total) * 100)}%`;
+});
+
+// 增益数值语义着色：正数绿、负数红、0/无数据灰
+function gainSignCls(val: number | null): string {
+  if (val === null || !val) return 'efm-flat';
+  return val > 0 ? 'efm-pos' : 'efm-neg';
+}
+async function loadEvalOverviewStats() {
+  try {
+    const data = await kcService.getEvalOverviewStats(scopeFilterParams());
+    improveVerifyStats.value = {
+      passed: data.verify_passed || 0,
+      failed: data.verify_failed || 0,
+    };
+    // 按 scene 取各知识类型的增益（coverage 差值 0~1 → pp）与原始覆盖率均值（hover 展示用）
+    const metrics: EvalSceneAvgMetric[] = data.scene_avg_metrics || [];
+    const byScene = (sc: string) => metrics.find(m => m.scene === sc);
+    const baseAvgPct = (byScene('baseline')?.coverage_avg ?? 0) * 100;
+    evalGainMetrics.value = GAIN_SCENES.map(cfg => {
+      const m = byScene(cfg.scene);
+      // 气泡用配对口径（coverage_base_avg/coverage_pair_avg 同任务集合），
+      // 两者差值与主数字增益严格一致；旧后端无配对字段时退回独立均值
+      return {
+        ...cfg,
+        gain: (m?.coverage ?? 0) * 100,
+        base: (m?.coverage_base_avg ?? 0) * 100 || baseAvgPct,
+        selfAvg: (m?.coverage_pair_avg ?? m?.coverage_avg ?? 0) * 100,
+      };
+    });
+    // 回流增益比率 hover：改进前 / 改进后覆盖率均值
+    const reflowRows: EvalSceneAvgMetric[] = data.reflow_type_metrics || [];
+    const beforeRow = reflowRows.find(m => m.scene === 'before_improved');
+    const afterRow = reflowRows.find(m => m.scene === 'improved');
+    reflowGainDetail.value = {
+      before: beforeRow?.coverage_avg ?? 0,
+      after: afterRow?.coverage_avg ?? 0,
+      has: !!(beforeRow || afterRow),
+    };
+  } catch {
+    // 静默失败
+  }
+}
+
+interface EvalScope {
+  scopeType: string;   // 'pdu' | 'department' | 'offering_id'
+  deptId: string | null;
+  productId: string | null;
+  pdu: string | null;
+}
+const props = defineProps<{ scope: EvalScope; currentUserId?: string }>();
+
+// 兼容：从 scope 中提取用于过滤的参数（按 scopeType 传 pdu_name/product_id/dept_name）
+function scopeFilterParams(): { dept_name?: string; product_id?: string; pdu_name?: string } {
+  const s = props.scope;
+  if (!s) return {};
+  if (s.scopeType === 'offering_id' && s.productId) return { product_id: s.productId };
+  if (s.scopeType === 'department' && s.deptId) return { dept_name: s.deptId };
+  if (s.scopeType === 'pdu' && s.pdu) return { pdu_name: s.pdu };
+  // 兜底：有 deptId 用 deptId
+  if (s.deptId) return { dept_name: s.deptId };
+  return {};
+}
+
+// Skill 评测范围参数（offering_id / pdu / department 三选一）
+function skillScopeParams(): { offering_id?: string; pdu?: string; department?: string } {
+  const scope = props.scope;
+  if (scope?.scopeType === 'offering_id' && scope.productId) return { offering_id: scope.productId };
+  if (scope?.scopeType === 'department' && scope.deptId) return { department: scope.deptId };
+  if (scope?.scopeType === 'pdu' && scope.pdu) return { pdu: scope.pdu };
+  return {};
+}
+function skillScopeValid(): boolean { return Object.values(skillScopeParams()).filter(Boolean).length === 1; }
+
+// scope 是否有效（有可用的过滤标识）
+function scopeValid(): boolean {
+  const s = props.scope;
+  if (!s) return false;
+  return !!(s.deptId || s.productId || s.pdu);
+}
+
+// ============== 类型定义 ==============
+interface FeatureItem {
+  description: string;
+  score: number;
+}
+interface CoverageDetail {
+  features: (FeatureItem & Partial<FeatureScoringItem>)[];
+  hunk_features: (FeatureItem & Partial<FeatureScoringItem>)[];
+}
+interface EvalMetrics {
+  coverage: number;   // 0~1
+  token: number;      // token 数
+  duration: number;   // 秒
+  coverage_detail?: CoverageDetail | null;
+}
+type EvalType = 'code_gen' | 'test_gen' | 'skill';
+type EvalConclusion = 'up' | 'down' | '';
+type ReflowStatus = 'pending' | 'processing' | 'done' | 'ignored';
+interface ReflowOpinion { file: string; opinion: string }
+interface EvalRow {
+  task_name: string;
+  task_source: string;         // 任务来源链接（MR 或 Skill 或 RAG 平台）
+  eval_type: EvalType;
+  status: 'done' | 'processing' | 'failed';
+  creator: string;
+  creator_name?: string | null;  // 创建人中文名（查 t_user_department_settings.ch_name 回填）
+  created_at: string;
+  eval_duration: number;       // 评测耗时（秒）
+  reflow_duration: number;     // 回流耗时（秒）
+  trigger_mode: 'auto' | 'manual';  // 触发方式
+  reflow_opinions: ReflowOpinion[];
+  reflow_expect: EvalConclusion;
+  reflow_status: ReflowStatus;
+  has_reflow: number;          // 0=无回流阶段, 1=有回流阶段
+  // ---- 手动分析字段（老任务/未手动分析时为 null/空） ----
+  session_ids: string[];       // 会话 ID 列表（详情接口已解码数组）
+  version_name: string[];      // 版本名称（由 JSON 数组字符串解析）
+  req_code: string[];          // 需求/DTS 单号（由 JSON 数组字符串解析）
+  ai_ratio: string;            // AI 占比（字符串数字，空串表示无值）
+  ai_usage: string;            // AI 使用说明
+  reflow_analysis_status: ReflowStatus | '';  // 回流分析状态，''表示无值
+  metrics: {
+    baseline: EvalMetrics;
+    work_knowledge: EvalMetrics;
+    product_knowledge: EvalMetrics;
+    field_knowledge: EvalMetrics;
+    full: EvalMetrics;
+    before_improved: EvalMetrics;  // 知识改进前（回流分析口径）
+    improved: EvalMetrics;   // 知识改进后
+  };
+  _id?: string;               // 后端主键（对接接口用）
+}
+interface EvalStageSummary {
+  count: number;
+  avgCoverage: number;
+  coverageGain: number;
+  avgDuration: number;
+}
+interface EvalSummary {
+  design: EvalStageSummary;
+  develop: EvalStageSummary;
+  test: EvalStageSummary;
+}
+type MetricKind = 'coverage' | 'token' | 'duration';
+type SceneKey = 'work_knowledge' | 'product_knowledge' | 'field_knowledge' | 'full' | 'improved';
+type SummaryMetricKey = 'coverage' | 'token' | 'duration';
+
+// ============== 新建评测任务弹窗 ==============
+interface EvalMode { key: 'baseline' | 'work_knowledge' | 'product_knowledge' | 'field_knowledge' | 'full'; label: string; disabled?: boolean }
+type EvalTaskType = 'code_gen' | 'test_gen' | 'skill';
+
+// 评测场景页签：知识增益评测 / Skill 评测
+type EvalTab = 'knowledge' | 'skill';
+const evalTab = ref<EvalTab>('knowledge');
+
+const evalModalVisible = ref(false);
+// 开始评测提交中标记：置灰按钮防连点重复触发任务
+const evalSubmitting = ref(false);
+const evalModes: EvalMode[] = [
+  { key: 'baseline', label: '无知识基线评测', disabled: true },
+  { key: 'product_knowledge', label: '仅产业知识增益评测' },
+  { key: 'work_knowledge', label: '仅作业知识增益评测' },
+  { key: 'field_knowledge', label: '仅领域知识增益评测' },
+  { key: 'full', label: '全量知识增益评测', disabled: true },
+];
+const evalTaskTypes: { key: EvalTaskType; label: string; desc: string; disabled?: boolean; tip?: string }[] = [
+  { key: 'code_gen', label: '代码生成场景知识增益评测', desc: '基于MR链接评测代码生成场景下产业/作业/领域知识的增益效果，对比功能覆盖率、Token消耗与完成时长' },
+  { key: 'skill', label: 'Skill评测', desc: '勾选当前部门/产品下的 Skill，选择评测模式后发起评测，查看各 Skill 的评测报告' },
+  { key: 'test_gen', label: '测试生成场景知识增益评测', desc: '基于MR链接评测测试生成场景下知识的增益效果，对比用例通过率、缺陷检出率、Token消耗与完成时长', disabled: true, tip: '该功能建设中' },
+];
+const evalForm = reactive<{ taskName: string; taskType: EvalTaskType | ''; taskSource: string; modes: Set<string>; hasReflow: boolean }>({
+  taskName: '',
+  taskType: '',
+  taskSource: '',
+  modes: new Set<string>(['baseline', 'full']),
+  hasReflow: false,
+});
+
+// ============== Skill 评测 ==============
+// Skill 结果以本地 skill_id 为行主键；三个模式各自保留最新记录。
+const SKILL_MODE_KEYS = ['STATIC', 'TRIGGER', 'QUALITY'] as const;
+const skillEvalModes = ref<{ key: string; label: string }[]>([
+  { key: 'STATIC', label: '静态评测' }, { key: 'TRIGGER', label: '触发评测' }, { key: 'QUALITY', label: '质量评测' },
+]);
+let modesLoaded = false;
+async function loadSkillModes() {
+  if (modesLoaded) return;
+  try {
+    const response = await kcService.getSkillEvalModes();
+    skillEvalModes.value = SKILL_MODE_KEYS.map(key => ({ key, label: response.modes.find(mode => mode.key === key)?.name || skillModeLabel(key) }));
+    modesLoaded = true;
+  } catch { /* 保留三种固定模式，后续打开时可重试。 */ }
+}
+function normalizeSkillMode(mode: string): string { return String(mode || '').trim().toUpperCase(); }
+function normalizeSkillModeStatus(status: string): string { return String(status || 'not_evaluated').trim().toLowerCase(); }
+function skillModeLabel(key: string): string {
+  return skillEvalModes.value.find(mode => mode.key === normalizeSkillMode(key))?.label || key;
+}
+function skillModeResult(skill: SkillEvalSkillResult, mode: string): SkillEvalModeResult | null {
+  return skill.modes?.[normalizeSkillMode(mode)] || null;
+}
+function skillModeStatusLabel(status: string): string {
+  const key = normalizeSkillModeStatus(status);
+  return ({ not_evaluated: '未评测', pending: '待处理', queuing: '排队中', running: '评测中', completed: '执行完成', failed: '执行失败', cancelled: '已取消', canceled: '已取消', unknown: '查询失败' } as Record<string, string>)[key] || `处理中（${key}）`;
+}
+function skillModeClass(mode: string): string {
+  return ({ STATIC: 'mode-static', TRIGGER: 'mode-trigger', QUALITY: 'mode-quality' } as Record<string, string>)[mode] || 'mode-other';
+}
+function skillStatusLabel(status: string): string {
+  return ({ processing: '评测中', failed: '存在失败或取消', not_evaluated: '未评测', done: '三种模式执行完成', partial: '部分模式已完成', unknown: '结果查询失败' } as Record<string, string>)[status] || status || '未评测';
+}
+function skillErrorText(error: any): string {
+  const detail = error?.response?.data?.detail ?? error?.data?.detail ?? error?.detail ?? error?.message ?? error;
+  return typeof detail === 'string' ? detail : formatCellValue(detail);
+}
+function hasSkillMatchError(skill: SkillEvalSkillResult): boolean { return ['ambiguous', 'missing_name'].includes(skill.match_status); }
+function isSkillModeTerminal(result: SkillEvalModeResult | null): boolean {
+  return ['not_evaluated', 'completed', 'failed', 'cancelled', 'canceled'].includes(normalizeSkillModeStatus(result?.status || ''));
+}
+function hasReadySkillReport(result: SkillEvalModeResult | null): boolean {
+  return result?.status === 'completed' && result.report_status === 'ready' && result.report != null;
+}
+function skillReportState(result: SkillEvalModeResult | null): string {
+  if (!result) return '未评测';
+  if (result.status === 'completed') {
+    if (hasReadySkillReport(result)) return '';
+    if (result.report_status === 'unloaded') return '报告待加载';
+    if (result.report_status === 'error') return '报告读取失败';
+    return result.report_loading ? '' : '报告生成中';
+  }
+  return skillModeStatusLabel(result.status);
+}
+function skillModeNotice(result: SkillEvalModeResult | null): string {
+  if (skillResultsLoading.value && (result?.status === 'unknown' || result?.report_loading)) return '查询中…';
+  if (result?.status === 'failed') return `执行失败：${skillErrorText(result.error || '评测服务未返回失败原因')}`;
+  if (normalizeSkillModeStatus(result?.status || '') === 'unknown') return result?.report_error || '结果查询失败，请稍后重试。';
+  if (result?.report_status === 'error') return `报告读取失败：${result.report_error || '请稍后重新搜索'}`;
+  if (result?.report_status === 'unloaded') return '正在加载报告，请稍候。';
+  if (result?.status === 'completed' && !hasReadySkillReport(result)) {
+    return skillDetailAttempts.value >= 4
+        ? '暂未读到报告，仍在自动重试。可点击立即刷新。'
+        : '执行已完成，正在获取报告…';
+  }
+  return `${skillModeStatusLabel(result?.status || 'not_evaluated')}，暂无可查看的报告。`;
+}
+function skillModeVersion(skill: SkillEvalSkillResult, mode: string): string { return skillModeResult(skill, mode)?.version || '—'; }
+function parsedSkillReports(skill: SkillEvalSkillResult, mode: string) {
+  const source = skillModeResult(skill, mode);
+  if (hasSkillMatchError(skill)) return [];
+  return hasReadySkillReport(source) ? skillReportVariants(source!.report, mode) : [];
+}
+function skillModeGlance(skill: SkillEvalSkillResult, mode: string): SkillReportEntry[] {
+  // 后端按页返回已就绪的摘要。慢报告不会遮住其他已收到的结果。
+  const source = skillModeResult(skill, mode);
+  if (!source || source.status !== 'completed') return [];
+  const reports = parsedSkillReports(skill, mode);
+  const preferred = source.version?.replace(/^v/i, '');
+  const report = reports.find(item => item.version.replace(/^v/i, '') === preferred) || reports[0];
+  return report ? reportSummaryEntries(report.report, mode).slice(0, 2) : [];
+}
+
+const skillForm = reactive({ modes: new Set<string>(['STATIC']), selected: new Set<string>(), keyword: '' });
+const evaluableSkills = ref<SkillEvalSkillItem[]>([]);
+const skillListLoading = ref(false), skillListError = ref('');
+const skillListPage = ref(1), skillListPageSize = ref(10), skillListTotal = ref(0);
+const skillListTotalPages = computed(() => Math.max(1, Math.ceil(skillListTotal.value / skillListPageSize.value)));
+const selectingAllSkills = ref(false), skillSubmitting = ref(false), skillSubmitError = ref('');
+let pickerRequest = 0, pickerSession = 0;
+function toggleSkillMode(key: string) { if (skillForm.modes.has(key)) skillForm.modes.delete(key); else skillForm.modes.add(key); }
+function toggleSkillSelect(id: string) { if (skillForm.selected.has(id)) skillForm.selected.delete(id); else skillForm.selected.add(id); }
+const allCurrentPageSelected = computed(() => evaluableSkills.value.length > 0 && evaluableSkills.value.every(skill => skillForm.selected.has(skill.skill_id)));
+const someCurrentPageSelected = computed(() => evaluableSkills.value.some(skill => skillForm.selected.has(skill.skill_id)));
+function toggleSelectAllCurrentPage() {
+  const remove = allCurrentPageSelected.value;
+  evaluableSkills.value.forEach(skill => remove ? skillForm.selected.delete(skill.skill_id) : skillForm.selected.add(skill.skill_id));
+}
+function clearSelectedSkills() { skillForm.selected.clear(); }
+async function loadEvaluableSkills() {
+  if (!skillScopeValid()) return;
+  const request = ++pickerRequest, session = pickerSession;
+  skillListLoading.value = true; skillListError.value = '';
+  try {
+    const res = await kcService.getEvaluableSkills({ ...skillScopeParams(), keyword: skillForm.keyword.trim() || undefined, page: skillListPage.value, page_size: skillListPageSize.value });
+    if (request !== pickerRequest || session !== pickerSession) return;
+    evaluableSkills.value = res.items || []; skillListTotal.value = res.total || 0;
+  } catch (error) {
+    if (request !== pickerRequest || session !== pickerSession) return;
+    evaluableSkills.value = []; skillListTotal.value = 0; skillListError.value = skillErrorText(error);
+  } finally { if (request === pickerRequest && session === pickerSession) skillListLoading.value = false; }
+}
+async function selectAllSkills() {
+  if (!skillScopeValid() || selectingAllSkills.value || skillSubmitting.value) return;
+  const session = pickerSession, keyword = skillForm.keyword.trim(), scope = skillScopeParams(), ids: string[] = [];
+  selectingAllSkills.value = true;
+  try {
+    for (let page = 1; ; page++) {
+      const res = await kcService.getEvaluableSkills({ ...scope, keyword: keyword || undefined, page, page_size: 100 });
+      if (session !== pickerSession || keyword !== skillForm.keyword.trim()) return;
+      (res.items || []).forEach(skill => ids.push(skill.skill_id));
+      if (!res.items?.length || page * 100 >= res.total) break;
+    }
+    if (session === pickerSession) ids.forEach(id => skillForm.selected.add(id));
+  } catch (error) { if (session === pickerSession) skillListError.value = `全选失败：${skillErrorText(error)}`; }
+  finally { if (session === pickerSession) selectingAllSkills.value = false; }
+}
+function searchEvaluableSkills() { if (skillSubmitting.value) return; pickerSession++; selectingAllSkills.value = false; skillListPage.value = 1; void loadEvaluableSkills(); }
+function goSkillListPage(page: number) { if (page < 1 || page > skillListTotalPages.value || page === skillListPage.value) return; skillListPage.value = page; void loadEvaluableSkills(); }
+
+// 列表按评测结果分页，报告和跟踪状态按 Skill ID 读取。
+const skillResults = shallowRef<SkillEvalSkillResult[]>([]);
+const skillResultsLoading = ref(false), skillResultsError = ref('');
+const skillResultsRefreshing = ref(false);
+const skillFilter = reactive({ keyword: '' });
+let skillSearchKeyword = '';
+let skillRequestedPage = 1;
+let displayedSkillPage = '';
+// 浏览历史与未访问页分开，预取下一页不会挤掉首页。
+interface SkillHistoryPage {
+  page: number;
+  data: SkillPageResult;
+  expires: number;
+  keepUntil: number;
+}
+const skillHistory = new Map<string, SkillHistoryPage>();
+const recentSkillDetails = new Map<string, { expires: number; result: SkillEvalModeResult }>();
+const skillPage = ref(1), skillPageSize = ref(10), skillTotal = ref(0), skillJumpPage = ref(1);
+const skillTotalPages = computed(() => Math.max(1, Math.ceil(skillTotal.value / skillPageSize.value)));
+const skillPlaceholderRows = computed(() => {
+  const remaining = skillTotal.value - (skillPage.value - 1) * skillPageSize.value;
+  return Math.min(skillPageSize.value, remaining > 0 ? remaining : 10);
+});
+function skillModeQuerying(skill: SkillEvalSkillResult, key: string): boolean {
+  if (hasSkillMatchError(skill)) return false;
+  const mode = skillModeResult(skill, key);
+  return !!mode?.report_loading || (skillResultsLoading.value && (!mode || mode.status === 'unknown'));
+}
+const skillPageNumbers = computed<(number | string)[]>(() => {
+  const total = skillTotalPages.value, current = skillPage.value;
+  const pages: (number | string)[] = [];
+  for (let page = 1; page <= total; page++) {
+    if (total <= 7 || page === 1 || page === total || Math.abs(page - current) <= 1) pages.push(page);
+    else if (pages[pages.length - 1] !== '...') pages.push('...');
+  }
+  return pages;
+});
+
+const skillDrawerVisible = ref(false), skillDrawerPanel = ref<HTMLElement | null>(null);
+const skillDrawerBody = ref<HTMLElement | null>(null);
+const activeSkill = shallowRef<SkillEvalSkillResult | null>(null), activeSkillMode = ref('STATIC');
+const skillDetailLoading = ref(false);
+const skillDetail = shallowRef<{ key: string; result: SkillEvalModeResult } | null>(null);
+let skillDetailAbort: AbortController | null = null;
+const selectedSkillReportVersions = ref<Record<string, string>>({});
+let skillDrawerTrigger: HTMLElement | null = null;
+const skillSubmission = ref<SkillEvalCreateResult | null>(null);
+const submissionIssues = computed(() => (skillSubmission.value?.items || []).flatMap(skill => Object.entries(skill.modes || {})
+    .filter(([, mode]) => mode.submission_status !== 'submitted').map(([key, mode]) => ({ key: `${skill.skill_id}:${key}`, name: skill.skill_name, mode: key, error: skillErrorText(mode.error || '未确认提交成功，请先确认结果') }))));
+interface PendingSkillObservation { before: string; seen: boolean; expires: number; }
+const skillObservationNotice = ref('');
+const pendingSkillObservations = reactive<Record<string, Record<string, PendingSkillObservation>>>({});
+function skillSourceIdentity(result: SkillEvalModeResult | null): string {
+  if (result?.external_task_id) return `task:${result.external_task_id}`;
+  // 缺少任务 ID 时用创建时间识别任务，避免将旧任务的状态更新当成本次评测。
+  return result?.created_at ? `created:${result.created_at}` : '';
+}
+function isAwaitingSkillSource(id: string, mode: string): boolean {
+  return !!pendingSkillObservations[id]?.[mode] && !pendingSkillObservations[id][mode].seen;
+}
+function isSkillModeActive(result: SkillEvalModeResult | null): boolean {
+  return !!result && normalizeSkillModeStatus(result.status) !== 'unknown' && !isSkillModeTerminal(result);
+}
+function observeSkillResults(items: SkillEvalSkillResult[]): boolean {
+  const now = Date.now();
+  const visibleIds = new Set(skillResults.value.map(skill => skill.skill_id));
+  let refreshPage = false;
+  Object.entries(pendingSkillObservations).forEach(([id, modes]) => {
+    Object.entries(modes).forEach(([mode, item]) => {
+      if (now >= item.expires) {
+        delete modes[mode];
+        skillObservationNotice.value = '部分所选模式尚未确认新结果，已停止等待。可重新搜索查看，请先确认结果再决定是否重试。';
+      }
+    });
+    if (!Object.keys(modes).length) delete pendingSkillObservations[id];
+  });
+  items.forEach(skill => {
+    const entries = pendingSkillObservations[skill.skill_id];
+    if (!entries) return;
+    Object.entries(entries).forEach(([mode, item]) => {
+      const result = skillModeResult(skill, mode);
+      const identity = skillSourceIdentity(result);
+      if (!result || !identity || identity === item.before || normalizeSkillModeStatus(result.status) === 'unknown') return;
+      if (!item.seen) {
+        item.seen = true;
+        if (!visibleIds.has(skill.skill_id)) refreshPage = true;
+      }
+      const reportPending = result.status === 'completed' && ['pending', 'unloaded'].includes(result.report_status);
+      if (isSkillModeTerminal(result) && !reportPending) {
+        if (!visibleIds.has(skill.skill_id)) refreshPage = true;
+        delete entries[mode];
+      }
+    });
+    if (!Object.keys(entries).length) delete pendingSkillObservations[skill.skill_id];
+  });
+  return refreshPage;
+}
+
+let skillPollTimer: ReturnType<typeof setTimeout> | null = null;
+let summaryPollAttempts = 0;
+let lastSkillStatusRefresh = 0;
+// 报告尚未落库时短间隔开始，持续缺失时逐步退避。
+const summaryPollDelays = [1200, 1800, 3000, 5000, 8000, 10000];
+let skillContext = 0, skillDisposed = false;
+let skillAbort = new AbortController();
+let skillViewAbort = new AbortController();
+function stopPollingSkillResults() {
+  if (skillPollTimer) clearTimeout(skillPollTimer);
+  skillPollTimer = null;
+}
+function stopSkillViewRequests(nextController?: AbortController, navigating = false) {
+  if (navigating) cancelSkillPrefetchTimers();
+  else discardSkillPrefetch();
+  skillViewAbort.abort();
+  skillViewAbort = nextController ?? new AbortController();
+  stopPollingSkillResults();
+  skillResultsLoading.value = false;
+  skillResultsRefreshing.value = false;
+}
+function isCurrentSkillView(signal: AbortSignal): boolean {
+  return !skillDisposed && !signal.aborted && evalTab.value === 'skill' && skillScopeValid();
+}
+function trackedSkillIds(): Set<string> {
+  const ids = new Set(Object.keys(pendingSkillObservations));
+  skillResults.value.forEach(skill => {
+    const needsRefresh = SKILL_MODE_KEYS.some(key => {
+      const result = skillModeResult(skill, key);
+      return isSkillModeActive(result) || result?.report_status === 'pending';
+    });
+    if (needsRefresh) ids.add(skill.skill_id);
+  });
+  return ids;
+}
+function scheduleSkillRefresh() {
+  stopPollingSkillResults();
+  if (skillSubmitting.value || skillResultsLoading.value || skillResultsRefreshing.value || skillResultsError.value) return;
+  if (!isCurrentSkillView(skillViewAbort.signal)) return;
+  const delay = summaryPollDelays[Math.min(summaryPollAttempts, summaryPollDelays.length - 1)];
+  const pending = skillResults.value.filter(skill => SKILL_MODE_KEYS.some(mode => {
+    const result = skillModeResult(skill, mode);
+    return result?.report_loading || result?.report_status === 'pending';
+  }));
+  if (pending.length) {
+    skillPollTimer = setTimeout(() => {
+      summaryPollAttempts++;
+      const now = Date.now();
+      const refreshStatuses = now - lastSkillStatusRefresh >= 10000;
+      if (refreshStatuses) lastSkillStatusRefresh = now;
+      const ids = refreshStatuses ? trackedSkillIds() : new Set<string>();
+      pending.forEach(skill => ids.add(skill.skill_id));
+      void refreshSkillRecords(ids, true);
+    }, delay);
+  } else {
+    summaryPollAttempts = 0;
+    if (trackedSkillIds().size) {
+      skillPollTimer = setTimeout(() => {
+        lastSkillStatusRefresh = Date.now();
+        void refreshSkillRecords(trackedSkillIds());
+      }, 10000);
+    }
+  }
+}
+type SkillResultsRequest = Omit<Parameters<typeof kcService.getSkillEvalResults>[0], 'report_view'> & {
+  include_reports?: boolean;
+  skill_ids?: string[];
+  report_view?: 'full' | 'summary' | 'page_summary';
+  report_mode?: string;
+};
+type SkillReportQuery = Pick<SkillResultsRequest, 'include_reports' | 'report_mode'> & { report_view?: 'full' | 'summary' };
+interface SkillPageResult {
+  items?: SkillEvalSkillResult[];
+  total: number;
+  tasks_loading?: boolean;
+  reports_loading?: boolean;
+  tasks_error?: string | null;
+}
+function skillPageKey(page: number): string {
+  return JSON.stringify([skillContext, skillScopeParams(), skillSearchKeyword, skillPageSize.value, page]);
+}
+function requestSkillPage(page: number, signal: AbortSignal): Promise<SkillPageResult> {
+  const params: SkillResultsRequest = {
+    ...skillScopeParams(), keyword: skillSearchKeyword || undefined, page, page_size: skillPageSize.value,
+    include_reports: true, report_view: 'page_summary',
+  };
+  return kcService.getSkillEvalResults(params as Parameters<typeof kcService.getSkillEvalResults>[0], signal);
+}
+// 缓存仅在本组件、当前筛选范围内生效。翻页直接接管已发出的请求。
+interface SkillPagePrefetch {
+  page: number;
+  controller: AbortController;
+  expires: number;
+  promise: Promise<SkillPageResult | undefined>;
+  data?: SkillPageResult;
+}
+const skillPages = new Map<string, SkillPagePrefetch>();
+let skillPrefetchTimer: ReturnType<typeof setTimeout> | undefined;
+let skillHintTimer: ReturnType<typeof setTimeout> | undefined;
+function cancelSkillPrefetchTimers() {
+  if (skillPrefetchTimer !== undefined) clearTimeout(skillPrefetchTimer);
+  if (skillHintTimer !== undefined) clearTimeout(skillHintTimer);
+  skillPrefetchTimer = skillHintTimer = undefined;
+}
+function discardSkillPrefetch() {
+  cancelSkillPrefetchTimers();
+  skillPages.forEach(entry => entry.controller.abort());
+  skillPages.clear();
+  skillHistory.clear();
+}
+function scheduleSkillPrefetch() {
+  discardSkillPrefetch();
+  skillPrefetchTimer = setTimeout(() => {
+    skillPrefetchTimer = undefined;
+    prefetchSkillFirstPage();
+  }, 200);
+}
+function prefetchSkillFirstPage() {
+  if (evalTab.value !== 'knowledge' || skillPage.value !== 1 || skillSearchKeyword || skillPageSize.value !== 10) return;
+  startSkillPrefetch(1);
+}
+function skillPageExpiry(data: SkillPageResult) {
+  const changing = data.items?.some(skill => SKILL_MODE_KEYS.some(mode => {
+    const value = skillModeResult(skill, mode);
+    return isSkillModeActive(value) || value?.report_status === 'pending';
+  }));
+  return Date.now() + (changing ? 3000 : 30000);
+}
+function rememberSkillPage(key: string, page: number, data: SkillPageResult, expires: number) {
+  skillHistory.delete(key);
+  if (!data.items?.length || data.tasks_error || skillPagePending(data)) return;
+  skillHistory.set(key, { page, data, expires, keepUntil: expires + 5 * 60 * 1000 });
+  // 首页固定保留，其他页面按最近访问顺序淘汰。
+  if (skillHistory.size > 10) {
+    for (const [other, record] of skillHistory) {
+      if (record.page === 1) continue;
+      skillHistory.delete(other);
+      break;
+    }
+  }
+}
+function visitedSkillPage(key: string) {
+  const entry = skillHistory.get(key);
+  if (!entry || entry.keepUntil > Date.now()) return entry;
+  skillHistory.delete(key);
+  return undefined;
+}
+function putSkillPage(key: string, entry: SkillPagePrefetch) {
+  skillPages.delete(key);
+  skillPages.set(key, entry);
+  while (skillPages.size > 5) {
+    const oldest = skillPages.keys().next();
+    if (oldest.done) break;
+    skillPages.get(oldest.value)?.controller.abort();
+    skillPages.delete(oldest.value);
+  }
+}
+function cachedSkillPage(key: string) {
+  const entry = skillPages.get(key);
+  if (!entry || entry.expires > Date.now()) return entry;
+  entry.controller.abort();
+  skillPages.delete(key);
+  return undefined;
+}
+async function fetchSkillPreview(page: number, signal: AbortSignal) {
+  let data = await requestSkillPage(page, signal);
+  // 兼容先返回目录的服务。在已进入评测页后，预取也可短暂接续一次。
+  if (isCurrentSkillView(signal) && !data.tasks_error && skillPagePending(data)) {
+    await new Promise<void>(resolve => setTimeout(resolve, 150));
+    if (isCurrentSkillView(signal)) data = await requestSkillPage(page, signal);
+  }
+  return data;
+}
+function startSkillPrefetch(page: number): SkillPagePrefetch | undefined {
+  if (skillDisposed || !skillScopeValid() || skillSubmitting.value
+      || (typeof document !== 'undefined' && document.hidden)) return;
+  const key = skillPageKey(page);
+  const seen = visitedSkillPage(key);
+  if (seen && seen.expires > Date.now()) return;
+  const cached = cachedSkillPage(key);
+  if (cached) return cached;
+  for (const [oldKey, item] of skillPages) {
+    if (item.expires > Date.now()) continue;
+    item.controller.abort();
+    skillPages.delete(oldKey);
+  }
+  if ([...skillPages.values()].filter(item => !item.data).length >= 2) return;
+  const controller = new AbortController();
+  const promise = fetchSkillPreview(page, controller.signal).then(data => {
+    if (controller.signal.aborted || data.tasks_error) return undefined;
+    return data;
+  }).catch(() => undefined);
+  const entry: SkillPagePrefetch = { page, controller, expires: Date.now() + 12000, promise };
+  putSkillPage(key, entry);
+  void promise.then(data => {
+    if (skillPages.get(key) !== entry) return;
+    if (!data || skillPagePending(data) || !data.items?.length) {
+      skillPages.delete(key);
+      return;
+    }
+    entry.data = data;
+    entry.expires = skillPageExpiry(data);
+  });
+  return entry;
+}
+function takeSkillPrefetch(key: string) {
+  const entry = cachedSkillPage(key);
+  skillPages.delete(key);
+  return entry;
+}
+async function prefetchFollowingPages(page: number, signal: AbortSignal) {
+  const last = Math.min(skillTotalPages.value, page + (skillPageSize.value === 10 ? 2 : 1));
+  // 跨页跳转后，释放原页面附近尚未完成的预取，优先为新页补齐后续页。
+  for (const [key, entry] of skillPages) {
+    if (!entry.data && (entry.page <= page || entry.page > last)) {
+      entry.controller.abort();
+      skillPages.delete(key);
+    }
+  }
+  for (let target = page + 1; target <= last; target++) {
+    if (!isCurrentSkillView(signal) || skillPage.value !== page || skillResultsLoading.value) return;
+    const seen = visitedSkillPage(skillPageKey(target));
+    if (seen && seen.expires > Date.now()) continue;
+    const entry = startSkillPrefetch(target);
+    if (!entry) return;
+    const data = entry.data ?? await entry.promise;
+    if (!data || skillPagePending(data) || !data.items?.length) return;
+  }
+}
+function hintSkillPage(page: number | string) {
+  if (skillHintTimer !== undefined) clearTimeout(skillHintTimer);
+  const target = Number(page);
+  if (!Number.isInteger(target) || target < 1 || target > skillTotalPages.value || target === skillPage.value) return;
+  skillHintTimer = setTimeout(() => {
+    skillHintTimer = undefined;
+    if (isCurrentSkillView(skillViewAbort.signal) && target !== skillPage.value) startSkillPrefetch(target);
+  }, 90);
+}
+
+async function findScopedSkillResults(
+    ids: Set<string>, scope: ReturnType<typeof skillScopeParams>, signal: AbortSignal,
+    reportQuery: SkillReportQuery = { include_reports: false },
+): Promise<SkillEvalSkillResult[]> {
+  const found: SkillEvalSkillResult[] = [];
+  const requested = [...ids];
+  for (let start = 0; start < requested.length; start += 100) {
+    if (signal.aborted) break;
+    const batch = requested.slice(start, start + 100);
+    const params: SkillResultsRequest = {
+      ...scope, ...reportQuery, skill_ids: batch, page: 1, page_size: batch.length,
+    };
+    const res = await kcService.getSkillEvalResults(params as Parameters<typeof kcService.getSkillEvalResults>[0], signal);
+    found.push(...(res.items || []));
+  }
+  return found;
+}
+function sameSkillTask(current: SkillEvalModeResult, previous: SkillEvalModeResult): boolean {
+  return current.external_task_id === previous.external_task_id
+      && current.updated_at === previous.updated_at && current.version === previous.version;
+}
+function preserveLoadedSkillReports(items: SkillEvalSkillResult[]): SkillEvalSkillResult[] {
+  const previous = new Map(skillResults.value.map(skill => [skill.skill_id, skill]));
+  return items.map(skill => {
+    const before = previous.get(skill.skill_id);
+    SKILL_MODE_KEYS.forEach(mode => {
+      const current = skillModeResult(skill, mode), old = before ? skillModeResult(before, mode) : null;
+      if (current && ['unloaded', 'pending'].includes(current.report_status)
+          && old && hasReadySkillReport(old) && sameSkillTask(current, old)) {
+        current.report = old.report;
+        current.report_status = 'ready';
+        current.report_loading = false;
+        current.report_error = null;
+      }
+    });
+    return skill;
+  });
+}
