@@ -1,0 +1,301 @@
+<template>
+  <div class="kg-eval">
+    <template v-if="scopeValid()">
+      <!-- 三阶段评测汇总（已隐藏）-->
+      <section class="section" v-if="false">
+        <h2 class="section-title">知识评测汇总</h2>
+        <div class="eval-summary-cards">
+          <div class="eval-summary-card design">
+            <div class="es-head">
+              <span class="es-tag">设计阶段</span>
+              <span class="es-count">{{ evalSummary.design.count }} 次评测</span>
+            </div>
+            <div class="es-chart-tabs">
+              <button :class="{ active: summaryMetric === 'coverage' }" @click="summaryMetric = 'coverage'">功能覆盖率</button>
+              <button :class="{ active: summaryMetric === 'token' }" @click="summaryMetric = 'token'">Token消耗</button>
+              <button :class="{ active: summaryMetric === 'duration' }" @click="summaryMetric = 'duration'">完成时长</button>
+            </div>
+            <v-chart class="es-chart" :option="evalChartOption('design')" autoresize />
+          </div>
+          <div class="eval-summary-card develop">
+            <div class="es-head">
+              <span class="es-tag">开发阶段</span>
+              <span class="es-count">{{ evalSummary.develop.count }} 次评测</span>
+            </div>
+            <div class="es-chart-tabs">
+              <button :class="{ active: summaryMetric === 'coverage' }" @click="summaryMetric = 'coverage'">功能覆盖率</button>
+              <button :class="{ active: summaryMetric === 'token' }" @click="summaryMetric = 'token'">Token消耗</button>
+              <button :class="{ active: summaryMetric === 'duration' }" @click="summaryMetric = 'duration'">完成时长</button>
+            </div>
+            <v-chart class="es-chart" :option="evalChartOption('develop')" autoresize />
+          </div>
+          <div class="eval-summary-card test">
+            <div class="es-head">
+              <span class="es-tag">测试阶段</span>
+              <span class="es-count">{{ evalSummary.test.count }} 次评测</span>
+            </div>
+            <div class="es-chart-tabs">
+              <button :class="{ active: summaryMetric === 'coverage' }" @click="summaryMetric = 'coverage'">功能覆盖率</button>
+              <button :class="{ active: summaryMetric === 'token' }" @click="summaryMetric = 'token'">Token消耗</button>
+              <button :class="{ active: summaryMetric === 'duration' }" @click="summaryMetric = 'duration'">完成时长</button>
+            </div>
+            <v-chart class="es-chart" :option="evalChartOption('test')" autoresize />
+          </div>
+        </div>
+      </section>
+
+      <!-- 评测明细表 -->
+      <section class="section content-section eval-detail-section">
+        <div class="content-head">
+          <div class="eval-head-left">
+            <h2>知识评测与回流</h2>
+            <div class="eval-scene-tabs">
+              <button :class="{ active: evalTab === 'knowledge' }" @click="switchEvalTab('knowledge')">知识增益评测</button>
+              <button :class="{ active: evalTab === 'skill' }" @pointerenter="prefetchSkillFirstPage" @focus="prefetchSkillFirstPage" @click="switchEvalTab('skill')">Skill 评测</button>
+            </div>
+          </div>
+          <button class="eval-new-btn" :disabled="skillSubmitting" @click="openEvalModal">
+            {{ evalTab === 'skill' ? '+ 发起 Skill 评测' : '+ 新建评测任务' }}
+          </button>
+        </div>
+
+        <!-- ===== 知识增益评测 ===== -->
+        <template v-if="evalTab === 'knowledge'">
+          <!-- 表头左上角常驻搜索框：筛选评测任务名称；清除筛选按钮随旁 -->
+          <div class="eval-filters">
+            <div class="eval-search-bar">
+              <label class="eval-search-box">
+                <i class="eval-search-icon"><d-icon name="icon-search"></d-icon></i>
+                <input v-model="evalFilter.reqTitle" placeholder="搜索评测任务名称" @keyup.enter="onFilterChange" />
+              </label>
+              <button class="eval-filter-clear" @click="clearEvalFilter">清除筛选</button>
+            </div>
+            <!-- 总览指标：各知识类型增益 / 知识回流增益比率 -->
+            <div class="eval-filter-metrics">
+            <span v-for="g in evalGainMetrics" :key="g.scene" class="efm-item">
+              {{ g.label }}
+              <span class="kmm-tip-wrap">
+                <i class="kmm-tip-icon">?</i>
+                <span class="kmm-tip-content">{{ g.desc }}<br>统计范围：当前选择的部门/产品（见左侧范围名），为该范围内全部评测任务的平均口径。</span>
+              </span>
+              <span class="kmm-tip-wrap efm-value-tip">
+                <b class="efm-value" :class="gainSignCls(g.gain)">{{ fmtSignedPct(g.gain) }}pp</b>
+                <span class="kmm-tip-content">无知识覆盖率：{{ g.base.toFixed(1) }}%<br>{{ g.label.replace('增益', '') }}覆盖率：{{ g.selfAvg.toFixed(1) }}%</span>
+              </span>
+            </span>
+              <span class="efm-item">知识回流增益比率
+              <span v-if="reflowGainDetail.has" class="kmm-tip-wrap efm-value-tip">
+                <b class="efm-value">{{ verifyPassRatePct }}</b>
+                <span class="kmm-tip-content">改进前覆盖率：{{ (reflowGainDetail.before * 100).toFixed(1) }}%<br>改进后覆盖率：{{ (reflowGainDetail.after * 100).toFixed(1) }}%</span>
+              </span>
+              <b v-else class="efm-value">{{ verifyPassRatePct }}</b>
+            </span>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="asset-table eval-table" v-col-resize data-col-resize-key="kg-eval-v5">
+              <colgroup>
+                <!-- table-layout:fixed 下 col 按位置映射，顺序须与表头严格一致；宽度用百分比保证不出横向滚动条 -->
+                <col class="eval-col-req-title" />
+                <col class="eval-col-req-code" />
+                <col class="eval-col-version-name" />
+                <col class="eval-col-ai-ratio" />
+                <col class="eval-col-session-ids" />
+                <col class="eval-col-ai-usage" />
+                <col class="eval-col-eval-type" />
+                <col class="eval-col-status" />
+                <col class="eval-col-duration" />
+                <col class="eval-col-reflow-analysis" />
+                <col class="eval-col-reflow-gain" />
+                <col class="eval-col-created-at" />
+                <col class="eval-col-trigger-mode" />
+                <col class="eval-col-ops" />
+              </colgroup>
+              <thead class="asset-table-head">
+              <tr>
+                <th class="th-filter">MR<i class="thf-icon" :class="{ active: !!evalFilter.reqTitle }" title="筛选" @click.stop="openThFilter('task', $event)"><d-icon :name="evalFilter.reqTitle ? 'icon-filter' : 'icon-filter-o'"></d-icon></i></th>
+                <th class="th-filter">关联需求/DTS<i class="thf-icon" :class="{ active: !!reqCodeSearch.state.text }" title="筛选" @click.stop="openThFilter('reqCode', $event)"><d-icon :name="reqCodeSearch.state.text ? 'icon-filter' : 'icon-filter-o'"></d-icon></i></th>
+                <th class="th-filter">版本名称<i class="thf-icon" :class="{ active: !!versionNameSearch.state.text }" title="筛选" @click.stop="openThFilter('versionName', $event)"><d-icon :name="versionNameSearch.state.text ? 'icon-filter' : 'icon-filter-o'"></d-icon></i></th>
+                <th class="th-filter">AI入库占比</th>
+                <th class="th-filter">会话信息</th>
+                <th class="th-filter">AI使用方式<i class="thf-icon" :class="{ active: !!evalFilter.aiUsage }" title="筛选" @click.stop="openThFilter('aiUsage', $event)"><d-icon :name="evalFilter.aiUsage ? 'icon-filter' : 'icon-filter-o'"></d-icon></i></th>
+                <th class="th-filter">场景</th>
+                <th class="th-filter">评测状态<i class="thf-icon" :class="{ active: !!evalFilter.status }" title="筛选" @click.stop="openThFilter('status', $event)"><d-icon :name="evalFilter.status ? 'icon-filter' : 'icon-filter-o'"></d-icon></i></th>
+                <th class="th-filter">知识增益比</th>
+                <th class="th-filter">回流分析状态<i class="thf-icon" :class="{ active: !!evalFilter.reflowAnalysisStatus }" title="筛选" @click.stop="openThFilter('reflowAnalysisStatus', $event)"><d-icon :name="evalFilter.reflowAnalysisStatus ? 'icon-filter' : 'icon-filter-o'"></d-icon></i></th>
+                <th class="th-filter">回流增益比</th>
+                <th class="th-filter">创建时间</th>
+                <th class="th-filter">创建方式<span class="kmm-tip-wrap"><i class="kmm-tip-icon">?</i><span class="kmm-tip-content">自动：系统定期分析已合入MR及其CodeAgent开发轨迹，基于轨迹完成知识评测和知识改进意见回流。<br>手动：用户在云见页面创建评测任务，通过对已合入MR进行需求重放，完成知识价值评估，无知识回流阶段。</span></span></th>
+                <th class="th-filter">操作</th>
+              </tr>
+              </thead>
+              <tbody>
+              <!-- 无数据时保留表头，仅表体显示空态 -->
+              <tr v-if="!filteredEvalRows.length">
+                <td class="eval-empty-cell" colspan="14">该部门暂无评测数据。</td>
+              </tr>
+              <tr v-for="(r, idx) in filteredEvalRows" :key="idx" class="hierarchy-row hierarchy-row-product clickable-row" :class="{ 'row-active': activeRow === r }" @click="openDrawer(r)">
+                <td class="eval-req-title">
+                  <a class="eval-obj-link" :href="r.task_source" target="_blank" rel="noopener" :title="r.task_source" @click.stop>{{ r.task_name }}</a>
+                </td>
+                <!-- 手动分析字段：老任务为 null，统一显示 '—' -->
+                <td class="eval-req-code" :title="r.req_code.join('、')">{{ r.req_code.join('、') || '—' }}</td>
+                <td class="eval-version-name" :title="r.version_name.join('、')">{{ r.version_name.join('、') || '—' }}</td>
+                <td class="eval-ai-ratio"><span v-if="formatAiRatio(r.ai_ratio)">{{ formatAiRatio(r.ai_ratio) }}</span><span v-else class="gain-empty">—</span></td>
+                <td class="eval-session-ids" :title="r.session_ids.join('、')">
+                  <template v-if="r.session_ids.length">
+                    <template v-for="(sid, i) in r.session_ids" :key="sid">
+                      <span v-if="i" class="session-sep">、</span>
+                      <a class="session-link" :href="SESSION_ANALYSIS_URL_PREFIX + encodeURIComponent(sid)" target="_blank" rel="noopener noreferrer" @click.stop>{{ shortSessionId(sid) }}</a>
+                    </template>
+                  </template>
+                  <span v-else class="gain-empty">—</span>
+                </td>
+                <td class="eval-ai-usage">{{ r.ai_usage || '—' }}</td>
+                <td>{{ evalThemeLabel[r.eval_type] || '—' }}</td>
+                <td><span class="status-pill" :class="r.status">{{ r.status === 'done' ? '已完成' : r.status === 'processing' ? '进行中' : '失败' }}</span></td>
+                <td class="eval-gain">
+                  <span v-if="gainInfo(r)" class="gain-pill" :class="gainInfo(r)!.cls"><i class="gain-arrow"></i>{{ gainInfo(r)!.text }}</span>
+                  <span v-else class="gain-empty">—</span>
+                </td>
+                <td>
+                  <span v-if="r.reflow_analysis_status" class="gov-status-pill" :class="r.reflow_analysis_status">{{ reflowAnalysisStatusLabel(r.reflow_analysis_status) }}</span>
+                  <span v-else class="gain-empty">—</span>
+                </td>
+                <td class="eval-reflow-gain" @click.stop="openDrawer(r, 'reflow')" title="点击查看知识回流详情">
+                  <span v-if="reflowGainInfo(r)" class="gain-pill" :class="reflowGainInfo(r)!.cls"><i class="gain-arrow"></i>{{ reflowGainInfo(r)!.text }}</span>
+                  <span v-else class="gain-empty">—</span>
+                </td>
+                <td class="eval-created-at">{{ r.created_at }}</td>
+                <td>{{ r.trigger_mode === 'auto' ? '系统自动' : '用户手动' }}</td>
+                <td>
+                  <button class="eval-detail-btn" @click.stop="openDrawer(r)">查看详情</button>
+                </td>
+                <!-- 暂时隐藏：回流预期/回流状态
+                <td>
+                  <span v-if="r.reflow_expect" class="conclusion-pill" :class="r.reflow_expect">{{ r.reflow_expect === 'up' ? '效果上升' : '效果下降' }}</span>
+                  <span v-else>—</span>
+                </td>
+                <td>
+                  <span v-if="r.reflow_status" class="gov-status-pill" :class="r.reflow_status">{{ reflowStatusLabel[r.reflow_status] }}</span>
+                  <span v-else>—</span>
+                </td>
+                -->
+              </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- 分页 -->
+          <div v-if="evalTotal > 0" class="eval-pagination">
+            <div class="eval-page-size">
+              每页
+              <select v-model.number="evalPageSize" @change="onPageSizeChange">
+                <option :value="10">10</option>
+                <option :value="20">20</option>
+                <option :value="50">50</option>
+              </select>
+              条
+            </div>
+            <div class="eval-page-info">共 {{ evalTotal }} 条</div>
+            <div class="eval-page-nav">
+              <button :disabled="evalPage <= 1" @click="goToPage(evalPage - 1)">上一页</button>
+              <template v-for="p in evalPageNumbers" :key="p">
+                <span v-if="p === '...'" class="eval-page-ellipsis">…</span>
+                <button v-else :class="{ active: p === evalPage }" @click="goToPage(p)">{{ p }}</button>
+              </template>
+              <button :disabled="evalPage >= evalTotalPages" @click="goToPage(evalPage + 1)">下一页</button>
+            </div>
+            <div class="eval-page-jump">
+              跳至
+              <input type="number" min="1" :max="evalTotalPages" v-model.number="evalJumpPage" @keyup.enter="goToPage(evalJumpPage)" />
+              页
+            </div>
+          </div>
+
+          <!-- 表头筛选弹层（Teleport 到 body + fixed 定位：避开表格 overflow 裁剪与 backdrop-filter 包含块影响） -->
+          <Teleport to="body">
+            <div v-if="thFilter.open" class="thf-pop" :style="thFilterStyle" @mousedown.stop>
+              <!-- 枚举筛选：任务状态 / 是否包含回流 / AI使用方式 / 回流分析状态 -->
+              <ul v-if="isThEnumFilter" class="thf-options">
+                <li v-for="opt in thEnumOptions[thFilter.open as ThEnumFilterKey]" :key="opt.value"
+                    :class="{ selected: opt.value === thEnumValue[thFilter.open as ThEnumFilterKey] }"
+                    @click="pickThEnum(opt.value)">{{ opt.label }}</li>
+              </ul>
+              <!-- 关键字筛选：评测任务（与表格上方常驻搜索框同一字段） -->
+              <div v-else-if="thFilter.open === 'task'" class="thf-row">
+                <input v-model="evalFilter.reqTitle" placeholder="按任务名/来源筛选" @keyup.enter="applyThFilter" />
+                <button class="thf-apply" @click="applyThFilter">确定</button>
+              </div>
+              <!-- 远程搜索筛选：需求/DTS / 版本名称 -->
+              <template v-else>
+                <div class="thf-row">
+                  <div class="remote-search">
+                    <input v-model="thRemote.state.text" placeholder="输入关键字，回车模糊匹配" @focus="thRemote.reload()" @input="thRemote.onInput" @keyup.enter="applyThFilter" />
+                    <button v-if="thRemote.state.text" class="thf-clear-inline" title="清除筛选" @mousedown.prevent @click="clearThRemoteInput"><d-icon name="icon-close"></d-icon></button>
+                    <ul v-if="thRemote.state.options.length" class="remote-options">
+                      <li v-for="o in thRemote.state.options" :key="o" @mousedown.prevent="thRemote.pick(o); closeThFilter()">{{ o }}</li>
+                    </ul>
+                  </div>
+                  <button class="thf-apply" @click="applyThFilter">确定</button>
+                </div>
+              </template>
+            </div>
+          </Teleport>
+        </template>
+
+        <!-- ===== Skill 评测：以 Skill 为单位 ===== -->
+        <template v-else>
+          <div class="eval-filters">
+            <div class="eval-filter-field"><span>Skill 名称 / 描述</span><input v-model="skillFilter.keyword" placeholder="搜索当前范围的 Skill" @keyup.enter="onSkillFilterChange" /></div>
+            <button class="eval-filter-clear" @click="onSkillFilterChange">搜索</button>
+            <button v-if="skillFilter.keyword" class="eval-filter-clear" @click="clearSkillFilter">清除</button>
+          </div>
+          <p v-if="!skillScopeValid()" class="skill-state">请先选择有效的部门、产品或 PDU。</p>
+          <p v-if="skillObservationNotice" class="skill-report-notice">{{ skillObservationNotice }}</p>
+          <div v-if="skillSubmission" class="skill-submission-notice" role="status">
+            <strong>已确认提交 {{ skillSubmission.submitted_count }} / {{ skillSubmission.total_count }} 项</strong>
+            <span v-if="skillSubmission.unconfirmed_count">，{{ skillSubmission.unconfirmed_count }} 项未确认。请先确认结果，再决定是否重试。</span>
+            <span v-else>，结果会自动刷新。</span>
+            <details v-if="submissionIssues.length"><summary>查看未确认项</summary><p v-for="item in submissionIssues" :key="item.key">{{ item.name }} · {{ skillModeLabel(item.mode) }}：{{ item.error }}</p></details>
+            <p v-if="Object.keys(pendingSkillObservations).length">正在等待所选模式的新记录或报告；新记录出现前仍可能显示上次结果。</p>
+            <button type="button" class="skill-text-button" @click="skillSubmission = null">收起提示</button>
+          </div>
+          <div v-if="skillResultsError" class="skill-state skill-state--error" role="alert">{{ skillResultsError }} <button class="skill-text-button" :disabled="skillResultsLoading" @click="loadSkillResults(skillRequestedPage)">重试</button></div>
+          <div v-if="skillResultsLoading" class="skill-list-hint" role="status">第 {{ skillPage }} 页 · {{ skillResults.length ? '更新中…' : '查询中…' }}</div>
+          <div v-if="skillResults.length || skillResultsLoading" class="table-wrap" :aria-busy="skillResultsLoading">
+            <table class="asset-table eval-table skill-results-table" v-col-resize data-col-resize-key="kg-skill-results-v5">
+              <colgroup><col style="width:28%" /><col v-for="key in SKILL_MODE_KEYS" :key="key" style="width:24%" /></colgroup>
+              <thead class="asset-table-head"><tr><th>Skill</th><th v-for="key in SKILL_MODE_KEYS" :key="key">{{ skillModeLabel(key) }}</th></tr></thead>
+              <tbody v-if="skillResultsLoading && !skillResults.length" aria-hidden="true">
+              <tr v-for="n in skillPlaceholderRows" :key="n" class="hierarchy-row hierarchy-row-product">
+                <td><span class="skill-name-placeholder"></span></td>
+                <td v-for="key in SKILL_MODE_KEYS" :key="key"><span class="skill-mode-status skill-querying">查询中</span></td>
+              </tr>
+              </tbody>
+              <tbody v-else><tr v-for="skill in skillResults" :key="skill.skill_id" class="hierarchy-row hierarchy-row-product clickable-row" :class="{ 'row-active': activeSkill?.skill_id === skill.skill_id }" @click="openSkillDrawer(skill)">
+                <td><button class="skill-name-link" @click.stop="openSkillDrawer(skill)">{{ skill.skill_name || skill.name || '未命名 Skill' }}</button><p v-if="hasSkillMatchError(skill)" class="skill-match-error">{{ skill.match_error || '评测记录关联异常' }}</p></td>
+                <td v-for="key in SKILL_MODE_KEYS" :key="key"><button type="button" class="skill-mode-cell" @click.stop="openSkillDrawer(skill, key)">
+                  <span v-if="skillModeQuerying(skill, key)" class="skill-mode-status skill-querying">查询中</span>
+                  <template v-else>
+                  <span class="skill-mode-meta">
+                  <span class="skill-mode-status" :class="skillModeResult(skill, key)?.status || 'not_evaluated'">{{ hasSkillMatchError(skill) ? '关联异常' : skillModeStatusLabel(skillModeResult(skill, key)?.status || 'not_evaluated') }}</span>
+                    <span class="skill-mode-version">评测版本 {{ skillModeVersion(skill, key) }}</span>
+                  <span v-if="isAwaitingSkillSource(skill.skill_id, key)" class="skill-observation-note">等待新记录</span>
+                  <span v-if="!hasSkillMatchError(skill) && skillModeResult(skill, key)?.status === 'completed' && skillReportState(skillModeResult(skill, key))" class="skill-report-state" :class="{ 'has-error': skillModeResult(skill, key)?.report_status === 'error' }">{{ skillReportState(skillModeResult(skill, key)) }}</span>
+                  </span>
+                    <span v-for="entry in skillModeGlance(skill, key)" :key="entry.key" class="skill-cell-metric">{{ entry.label }} <b>{{ entry.value }}</b><small v-if="entry.detail">（{{ entry.detail }}）</small></span>
+                  </template>
+                </button></td>
+              </tr></tbody>
+            </table>
+          </div>
+          <p v-else-if="!skillResultsLoading && !skillResultsError && skillScopeValid()" class="empty-text">{{ skillFilter.keyword ? '没有匹配的评测中或已有结果的 Skill。' : '该范围暂无评测中或已有结果的 Skill。' }}</p>
+          <div v-if="skillTotal > 0" class="eval-pagination">
+            <div class="eval-page-size">每页 <select v-model.number="skillPageSize" @change="onSkillPageSizeChange"><option :value="10">10</option><option :value="20">20</option><option :value="50">50</option></select> 个 Skill</div>
+            <div class="eval-page-info">共 {{ skillTotal }} 个 Skill</div>
+            <div class="eval-page-nav"><button :disabled="skillPage <= 1" @pointerenter="hintSkillPage(skillPage - 1)" @focus="hintSkillPage(skillPage - 1)" @click="goToSkillPage(skillPage - 1)">上一页</button><template v-for="(page, index) in skillPageNumbers" :key="index"><span v-if="page === '...'" class="eval-page-ellipsis">…</span><button v-else :class="{ active: page === skillPage }" @pointerenter="hintSkillPage(page)" @focus="hintSkillPage(page)" @click="goToSkillPage(page)">{{ page }}</button></template><button :disabled="skillPage >= skillTotalPages" @pointerenter="hintSkillPage(skillPage + 1)" @focus="hintSkillPage(skillPage + 1)" @click="goToSkillPage(skillPage + 1)">下一页</button></div>
+            <div class="eval-page-jump">跳至 <input type="number" min="1" :max="skillTotalPages" v-model.number="skillJumpPage" @input="hintSkillPage(($event.target as HTMLInputElement).value)" @keyup.enter="goToSkillPage(skillJumpPage)" /> 页</div>
+          </div>
+        </template>
