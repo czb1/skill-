@@ -1,0 +1,975 @@
+</section>
+
+      <!-- 评测任务明细侧边栏 -->
+      <transition name="drawer-slide">
+        <div v-if="drawerVisible" class="drawer-mask" @click.self="closeDrawer">
+          <aside class="drawer-panel" role="dialog" aria-modal="true">
+
+            <div v-if="activeRow" class="drawer-body">
+              <!-- Tab 页签 -->
+              <div class="drawer-tabs">
+                <button v-for="t in drawerTabs" :key="t.key"
+                        :class="['drawer-tab', { active: drawerTab === t.key }]"
+                        @click="drawerTab = t.key">{{ t.label }}</button>
+                <button class="drawer-close" @click="closeDrawer" aria-label="关闭">×</button>
+              </div>
+
+              <!-- 评测详情（基础信息 + 评测指标） -->
+              <section v-show="drawerTab === 'detail'" class="drawer-section">
+                <h4 class="drawer-detail-title">基础信息</h4>
+                <div class="drawer-meta-grid">
+                  <div class="drawer-meta-item">
+                    <span class="meta-label">场景</span>
+                    <span class="meta-value"><span class="eval-type-pill" :class="activeRow.eval_type">{{ evalThemeLabel[activeRow.eval_type] }}</span></span>
+                  </div>
+                  <div class="drawer-meta-item">
+                    <span class="meta-label">任务状态</span>
+                    <span class="meta-value"><span class="status-pill" :class="activeRow.status">{{ activeRow.status === 'done' ? '已完成' : activeRow.status === 'processing' ? '进行中' : '失败' }}</span></span>
+                  </div>
+                  <div class="drawer-meta-item">
+                    <span class="meta-label">耗时</span>
+                    <span class="meta-value">{{ activeRow.status === 'done' ? fmtDur(activeRow.eval_duration) : '—' }}</span>
+                  </div>
+                  <div class="drawer-meta-item">
+                    <span class="meta-label">触发方式</span>
+                    <span class="meta-value">{{ activeRow.trigger_mode === 'auto' ? '自动' : '手动' }}</span>
+                  </div>
+                  <div class="drawer-meta-item">
+                    <span class="meta-label">创建时间</span>
+                    <span class="meta-value">{{ activeRow.created_at }}</span>
+                  </div>
+                  <div class="drawer-meta-item drawer-meta-trigger">
+                    <span class="meta-label">任务触发来源</span>
+                    <span class="meta-value">
+                    <a class="meta-trigger-link" :href="activeRow.task_source" target="_blank" rel="noopener" :title="activeRow.task_source">{{ activeRow.task_source }}</a>
+                  </span>
+                  </div>
+                  <!-- 手动分析新增字段：老任务/未手动分析时无值，整体隐藏 -->
+                  <template v-if="hasManualAnalysisInfo">
+                    <div class="drawer-meta-item">
+                      <span class="meta-label">版本名称</span>
+                      <span class="meta-value" :title="activeRow.version_name.join('、')">{{ activeRow.version_name.join('、') || '—' }}</span>
+                    </div>
+                    <div class="drawer-meta-item">
+                      <span class="meta-label">需求/DTS</span>
+                      <span class="meta-value" :title="activeRow.req_code.join('、')">{{ activeRow.req_code.join('、') || '—' }}</span>
+                    </div>
+                    <div v-if="formatAiRatio(activeRow.ai_ratio)" class="drawer-meta-item">
+                      <span class="meta-label">AI入库占比</span>
+                      <span class="meta-value">{{ formatAiRatio(activeRow.ai_ratio) }}</span>
+                    </div>
+                    <div v-if="activeRow.ai_usage" class="drawer-meta-item">
+                      <span class="meta-label">AI场景方式</span>
+                      <span class="meta-value" :title="activeRow.ai_usage">{{ activeRow.ai_usage }}</span>
+                    </div>
+                    <div v-if="activeRow.reflow_analysis_status" class="drawer-meta-item">
+                      <span class="meta-label">回流分析状态</span>
+                      <span class="meta-value">{{ reflowAnalysisStatusLabel(activeRow.reflow_analysis_status) }}</span>
+                    </div>
+                    <div v-if="activeRow.session_ids.length" class="drawer-meta-item drawer-meta-trigger">
+                      <span class="meta-label">会话ID</span>
+                      <span class="meta-value">
+                      <template v-for="(sid, i) in activeRow.session_ids" :key="sid">
+                        <span v-if="i" class="session-sep">、</span>
+                        <a class="session-link" :href="SESSION_ANALYSIS_URL_PREFIX + encodeURIComponent(sid)" target="_blank" rel="noopener noreferrer">{{ sid }}</a>
+                      </template>
+                    </span>
+                    </div>
+                  </template>
+                </div>
+
+                <h4 class="drawer-detail-title">评测指标</h4>
+                <template v-if="activeRow.status === 'done'">
+                  <div v-if="drawerMetricRows.some(s => s.done)" class="drawer-metric-charts">
+                    <div v-for="c in drawerMetricCharts" :key="c.key" class="drawer-metric-chart-item">
+                      <VChart :option="c.option" autoresize style="height: 220px;" />
+                    </div>
+                  </div>
+                  <p v-else class="drawer-empty">暂无评测指标数据</p>
+                  <div v-if="drawerMetricRows.some(s => s.done)" class="drawer-metric-table-wrap">
+                    <table class="drawer-metric-table">
+                      <thead>
+                      <tr>
+                        <th>场景</th>
+                        <th>功能覆盖率</th>
+                        <th>Token消耗</th>
+                        <th>完成时长</th>
+                      </tr>
+                      </thead>
+                      <tbody>
+                      <tr v-for="(scene, i) in drawerMetricRows.filter(s => s.done)" :key="i">
+                        <td class="dm-scene">{{ scene.label }}</td>
+                        <td>
+                          <span v-if="scene.metrics.coverage_detail" class="coverage-link" @click="openCoverageDetail(scene.label, scene.metrics.coverage_detail, scene.key)" title="点击查看功能覆盖率详情">{{ pct(scene.metrics.coverage) }}</span>
+                          <span v-else>{{ pct(scene.metrics.coverage) }}</span>
+                        </td>
+                        <td>{{ fmtToken(scene.metrics.token) }}</td>
+                        <td>{{ fmtDur(scene.metrics.duration) }}</td>
+                      </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                  <p v-else class="drawer-empty">暂无评测指标数据</p>
+                  <!-- SDD 环节知识追溯（全量知识场景，taskDetail 接口 stage_knowledge） -->
+                  <div v-if="traceHasData" class="trace-section">
+                    <h4 class="drawer-detail-title trace-title">
+                      知识追溯
+                      <span class="replay-help-icon" data-tip="按泳道展示 SDD 各环节（core-init/core-explore/core-design/core-apply）在全量知识场景下实际引用的知识，每条知识标注来源（source）">?</span>
+                      <span class="trace-summary">{{ traceSummary }}</span>
+                    </h4>
+                    <!-- 环节泳道：每列一个 SDD 环节，纵向挂载该环节引用的知识 -->
+                    <div class="trace-swimlane">
+                      <div v-for="lane in traceLanes" :key="'lane-' + lane.key" class="trace-lane">
+                        <div class="trace-lane-head">
+                          <span class="trace-lane-name">{{ lane.label }}</span>
+                          <span v-if="lane.items.length" class="trace-lane-count">{{ lane.items.length }} 条</span>
+                          <span v-else class="trace-lane-none">—</span>
+                        </div>
+                        <div class="trace-lane-body">
+                          <template v-if="lane.items.length">
+                            <div v-for="(it, i) in lane.items" :key="'ti-' + lane.key + '-' + i" class="trace-item">
+                              <div class="trace-item-head" @click="openTraceItem(lane.label, it)">
+                                <span class="trace-ktype-pill" :class="traceSourceClass(it.source)">{{ traceSourceLabel(it.source) }}</span>
+                                <span class="trace-item-name" :title="it.path || ''">{{ it.knowledge_name || it.path || it.knowledge_id || '未命名知识' }}</span>
+                                <span v-if="traceFragments(it.content).length" class="trace-item-toggle">查看</span>
+                              </div>
+                            </div>
+                          </template>
+                          <p v-else class="trace-empty">本环节未引用知识</p>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  <!-- 代码对比（按知识场景） -->
+                  <template v-if="evalReplayDiffSections.length">
+                    <h4 class="drawer-detail-title">
+                      代码生成对比
+                      <span class="replay-help-icon" data-tip="基于原始需求，在不同知识场景（无知识/仅产业知识/仅作业知识/仅领域知识/全量知识）下分别进行需求实现的代码对比">?</span>
+                    </h4>
+                    <div class="diff-tab-bar">
+                      <button
+                          v-for="sec in evalReplayDiffSections"
+                          :key="'tab-' + sec.key"
+                          class="diff-tab"
+                          :class="[sec.key, { active: evalActiveScene === sec.key }]"
+                          @click="evalActiveScene = sec.key"
+                      >{{ sec.label }}</button>
+                      <button class="diff-tab diff-expand-btn" @click="expandEvalDiffFullscreen" title="放大查看左右对比">⤢</button>
+                    </div>
+                    <template v-for="sec in evalReplayDiffSections" :key="'diff-' + sec.key">
+                      <div v-if="evalActiveScene === sec.key" class="gh-diff">
+                        <div class="gh-diff-pane">
+                          <table class="gh-diff-table">
+                            <tbody>
+                            <template v-for="(row, ri) in getDiffRows(sec.diffContent)" :key="ri">
+                              <tr v-if="row.type !== 'meta'" :class="'gh-diff-row gh-diff-' + row.type">
+                                <td class="gh-diff-lineno">{{ row.leftNum ?? '' }}</td>
+                                <td class="gh-diff-left" :class="{ 'gh-diff-cell-del': row.type === 'del' }">
+                                  <span v-if="row.type === 'del'" class="gh-diff-sign">-</span>{{ row.leftContent }}
+                                </td>
+                              </tr>
+                            </template>
+                            </tbody>
+                          </table>
+                        </div>
+                        <div class="gh-diff-pane">
+                          <table class="gh-diff-table">
+                            <tbody>
+                            <template v-for="(row, ri) in getDiffRows(sec.diffContent)" :key="ri">
+                              <tr v-if="row.type !== 'meta'" :class="'gh-diff-row gh-diff-' + row.type">
+                                <td class="gh-diff-lineno">{{ row.rightNum ?? '' }}</td>
+                                <td class="gh-diff-right" :class="{ 'gh-diff-cell-add': row.type === 'add' }">
+                                  <span v-if="row.type === 'add'" class="gh-diff-sign">+</span>{{ row.rightContent }}
+                                </td>
+                              </tr>
+                            </template>
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    </template>
+                  </template>
+                </template>
+                <p v-else class="drawer-empty">评测未完成，暂无指标数据</p>
+              </section>
+
+              <!-- 知识回流（合并回流意见 / 回流进度 / 改进效果 / 改进建议） -->
+              <section v-show="drawerTab === 'reflow'" class="drawer-section">
+                <!-- 无回流阶段：仅提示 -->
+                <p v-if="!activeRow.has_reflow" class="drawer-empty drawer-reflow-empty-tip">该任务无知识回流阶段</p>
+                <KnowledgeTraceWorkbench v-else embedded :task-id="activeRow._id" />
+              </section>
+
+            </div>
+          </aside>
+        </div>
+      </transition>
+
+      <!-- 知识改进建议详情弹窗 -->
+      <transition name="sug-detail-fade">
+        <div v-if="sugDetailVisible" class="sug-detail-overlay" @click.self="closeSugDetail">
+          <div class="sug-detail-modal is-draggable" :style="{ transform: `translate(${modalDragOffsets.sug.x}px, ${modalDragOffsets.sug.y}px)` }">
+            <div class="sug-detail-header" @mousedown="startModalDrag('sug', $event)">
+              <h3 class="sug-detail-title">
+                {{ activeSugDetail?.source || '' }} | {{ activeSugDetail?.knowledge_id || '' }}
+              </h3>
+              <button class="sug-detail-close" @click="closeSugDetail">&times;</button>
+            </div>
+            <div class="sug-detail-body">
+              <template v-if="activeSugDetail">
+                <!-- 非 gap：保留类，展示原文/改进后/改进建议/分诊原因 -->
+                <template v-if="!activeSugDetail.is_gap">
+                  <div class="sug-section-title">知识原文</div>
+                  <pre class="sug-pre">{{ activeSugDetail.original_content || '无内容' }}</pre>
+                  <template v-if="activeSugDetail.improved_content && activeSugDetail.improved_content !== activeSugDetail.original_content">
+                    <div class="sug-section-title">改进后内容</div>
+                    <pre class="sug-pre">{{ activeSugDetail.improved_content }}</pre>
+                  </template>
+                  <div class="sug-section-title">改进建议</div>
+                  <div class="sug-text">{{ activeSugDetail.suggestion }}</div>
+                  <div class="sug-section-title" v-if="activeSugDetail.triage_reason">分诊原因</div>
+                  <div class="sug-text sug-text-muted" v-if="activeSugDetail.triage_reason">{{ activeSugDetail.triage_reason }}</div>
+                </template>
+                <!-- gap：展示内容摘要/分析原因/补救建议 -->
+                <template v-else>
+                  <div class="sug-section-title" v-if="activeSugDetail.content_summary">内容摘要</div>
+                  <div class="sug-text" v-if="activeSugDetail.content_summary">{{ activeSugDetail.content_summary }}</div>
+                  <div class="sug-section-title" v-if="activeSugDetail.reason">分析原因</div>
+                  <div class="sug-text" v-if="activeSugDetail.reason">{{ activeSugDetail.reason }}</div>
+                  <div class="sug-section-title" v-if="activeSugDetail.remediation">补救建议</div>
+                  <div class="sug-text" v-if="activeSugDetail.remediation">{{ activeSugDetail.remediation }}</div>
+                  <div class="sug-section-title" v-if="activeSugDetail.suggestion">改进建议</div>
+                  <div class="sug-text" v-if="activeSugDetail.suggestion">{{ activeSugDetail.suggestion }}</div>
+                </template>
+              </template>
+            </div>
+          </div>
+        </div>
+      </transition>
+
+      <!-- 功能覆盖率详情弹窗 -->
+      <transition name="sug-detail-fade">
+        <div v-if="coverageDetailVisible" class="sug-detail-overlay" @click.self="closeCoverageDetail">
+          <div class="sug-detail-modal coverage-detail-modal">
+            <div class="sug-detail-header">
+              <h3>{{ activeCoverageDetail?.title || '功能覆盖率详情' }}</h3>
+              <button class="sug-detail-close" @click="closeCoverageDetail">&times;</button>
+            </div>
+            <div class="sug-detail-body">
+              <template v-if="activeCoverageDetail?.detail">
+                <!-- 覆盖率计算结果 -->
+                <div class="coverage-summary">
+                  <div class="coverage-summary-main">
+                    <span class="coverage-summary-label">综合覆盖率</span>
+                    <span class="coverage-summary-value">{{ coveragePercent(activeCoverageDetail.detail) }}</span>
+                  </div>
+                  <div class="coverage-summary-legend">
+                    <span class="coverage-legend-item"><i class="legend-dot green"></i>1.00 完全覆盖</span>
+                    <span class="coverage-legend-item"><i class="legend-dot yellow"></i>0.50 部分覆盖</span>
+                    <span class="coverage-legend-item"><i class="legend-dot red"></i>0.00 未覆盖</span>
+                  </div>
+                </div>
+                <!-- 计算过程 -->
+                <div class="coverage-calc">
+                  <div class="sug-section-title">覆盖率计算过程</div>
+                  <div class="coverage-calc-formula">
+                    覆盖率 = (Σ 大粒度特性得分 / 大粒度特性总数) × 0.7 + (Σ 小粒度特性得分 / 小粒度特性总数) × 0.3
+                  </div>
+                  <div class="coverage-calc-grid">
+                    <div class="coverage-calc-card">
+                      <div class="coverage-calc-card-head">
+                        <span class="coverage-calc-card-tag">大粒度特性</span>
+                        <span class="coverage-calc-card-weight">权重 0.7</span>
+                      </div>
+                      <div class="coverage-calc-card-row">
+                        <span class="coverage-calc-card-key">得分总和</span>
+                        <span class="coverage-calc-card-val">{{ coverageCalcParts(activeCoverageDetail.detail).fSum.toFixed(2) }}</span>
+                      </div>
+                      <div class="coverage-calc-card-row">
+                        <span class="coverage-calc-card-key">特性总数</span>
+                        <span class="coverage-calc-card-val">{{ coverageCalcParts(activeCoverageDetail.detail).fTotal }}</span>
+                      </div>
+                      <div class="coverage-calc-card-row">
+                        <span class="coverage-calc-card-key">平均得分</span>
+                        <span class="coverage-calc-card-val">{{ coverageCalcParts(activeCoverageDetail.detail).fAvg.toFixed(4) }}</span>
+                      </div>
+                      <div class="coverage-calc-card-row coverage-calc-card-subtotal">
+                        <span class="coverage-calc-card-key">加权贡献</span>
+                        <span class="coverage-calc-card-val">× 0.7 = {{ coverageCalcParts(activeCoverageDetail.detail).fPart.toFixed(4) }}</span>
+                      </div>
+                    </div>
+                    <div class="coverage-calc-card">
+                      <div class="coverage-calc-card-head">
+                        <span class="coverage-calc-card-tag">小粒度特性</span>
+                        <span class="coverage-calc-card-weight">权重 0.3</span>
+                      </div>
+                      <div class="coverage-calc-card-row">
+                        <span class="coverage-calc-card-key">得分总和</span>
+                        <span class="coverage-calc-card-val">{{ coverageCalcParts(activeCoverageDetail.detail).hSum.toFixed(2) }}</span>
+                      </div>
+                      <div class="coverage-calc-card-row">
+                        <span class="coverage-calc-card-key">特性总数</span>
+                        <span class="coverage-calc-card-val">{{ coverageCalcParts(activeCoverageDetail.detail).hTotal }}</span>
+                      </div>
+                      <div class="coverage-calc-card-row">
+                        <span class="coverage-calc-card-key">平均得分</span>
+                        <span class="coverage-calc-card-val">{{ coverageCalcParts(activeCoverageDetail.detail).hAvg.toFixed(4) }}</span>
+                      </div>
+                      <div class="coverage-calc-card-row coverage-calc-card-subtotal">
+                        <span class="coverage-calc-card-key">加权贡献</span>
+                        <span class="coverage-calc-card-val">× 0.3 = {{ coverageCalcParts(activeCoverageDetail.detail).hPart.toFixed(4) }}</span>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="coverage-calc-result">
+                    <span class="coverage-calc-result-eq">=</span>
+                    <span class="coverage-calc-result-expr">{{ coverageCalcParts(activeCoverageDetail.detail).fPart.toFixed(4) }} + {{ coverageCalcParts(activeCoverageDetail.detail).hPart.toFixed(4) }}</span>
+                    <span class="coverage-calc-result-arrow">→</span>
+                    <span class="coverage-calc-result-pct">{{ coveragePercent(activeCoverageDetail.detail) }}</span>
+                  </div>
+                </div>
+                <!-- 大粒度特性 features -->
+                <div class="sug-section-title">大粒度特性</div>
+                <div class="coverage-item-list">
+                  <div v-for="(item, idx) in (coverageScoringBlocks?.features || [])" :key="'f' + idx" class="coverage-item" :class="{ expanded: coverageItemExpanded['f-' + idx] }">
+                    <div class="coverage-item-head" @click="toggleCoverageItem('f-' + idx)">
+                      <div class="coverage-item-content">
+                        <div class="coverage-item-name">
+                          <span v-if="item.feature_id" class="coverage-item-id">{{ item.feature_id }}</span>
+                          {{ item.title || item.description || '—' }}
+                        </div>
+                      </div>
+                      <button class="coverage-score-btn" :class="'score-' + scoreLevel(item.score)" :title="'得分 ' + scoreLabel(item.score)">
+                        {{ scoreLabel(item.score) }}
+                      </button>
+                      <i class="coverage-item-arrow" :class="{ open: coverageItemExpanded['f-' + idx] }"></i>
+                    </div>
+                    <div v-if="coverageItemExpanded['f-' + idx]" class="coverage-item-detail">
+                      <div v-if="item.description && item.title" class="coverage-item-block">
+                        <div class="coverage-item-block-label">描述</div>
+                        <div class="coverage-item-block-text">{{ item.description }}</div>
+                      </div>
+                      <div v-if="item.acceptance_criteria && item.acceptance_criteria.length" class="coverage-item-block">
+                        <div class="coverage-item-block-label">验收条件</div>
+                        <ul class="coverage-criteria-list">
+                          <li v-for="(ac, ai) in item.acceptance_criteria" :key="ai">{{ ac }}</li>
+                        </ul>
+                      </div>
+                      <div v-if="item.reason" class="coverage-item-block">
+                        <div class="coverage-item-block-label">判分依据</div>
+                        <div class="coverage-item-block-text">{{ item.reason }}</div>
+                      </div>
+                      <div v-if="item.generated_evidence && item.generated_evidence.length" class="coverage-item-block">
+                        <div class="coverage-item-block-label">{{ activeCoverageDetail.title }}场景代码证据（{{ item.generated_evidence.length }}）</div>
+                        <div class="coverage-evidence-list">
+                          <div v-for="(ev, ei) in flatEvidence(item.generated_evidence)" :key="'ge-' + ei" class="coverage-evidence-row">
+                            <div class="coverage-evidence-body">
+                              <div class="coverage-evidence-file">
+                                <span v-if="ev.kind === 'addition' || ev.kind === 'deletion'" class="coverage-evidence-kind" :class="ev.kind === 'addition' ? 'ev-add' : 'ev-del'">{{ ev.kind === 'addition' ? '+' : '-' }}</span>
+                                {{ ev.file_path }}
+                              </div>
+                              <template v-if="isDiffEvidence(ev)">
+                                <div class="gh-diff coverage-evidence-diff">
+                                  <div class="gh-diff-pane">
+                                    <table class="gh-diff-table">
+                                      <tbody>
+                                      <template v-for="(row, ri) in getDiffRows(ev.code!)" :key="'l-' + ri">
+                                        <tr v-if="row.type !== 'meta'" :class="'gh-diff-row gh-diff-' + row.type">
+                                          <td class="gh-diff-lineno">{{ row.leftNum ?? '' }}</td>
+                                          <td class="gh-diff-left" :class="{ 'gh-diff-cell-del': row.type === 'del' }">
+                                            <span v-if="row.type === 'del'" class="gh-diff-sign">-</span>{{ row.leftContent }}
+                                          </td>
+                                        </tr>
+                                      </template>
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                  <div class="gh-diff-pane">
+                                    <table class="gh-diff-table">
+                                      <tbody>
+                                      <template v-for="(row, ri) in getDiffRows(ev.code!)" :key="'r-' + ri">
+                                        <tr v-if="row.type !== 'meta'" :class="'gh-diff-row gh-diff-' + row.type">
+                                          <td class="gh-diff-lineno">{{ row.rightNum ?? '' }}</td>
+                                          <td class="gh-diff-right" :class="{ 'gh-diff-cell-add': row.type === 'add' }">
+                                            <span v-if="row.type === 'add'" class="gh-diff-sign">+</span>{{ row.rightContent }}
+                                          </td>
+                                        </tr>
+                                      </template>
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                </div>
+                              </template>
+                              <pre v-else-if="ev.code" class="coverage-evidence-code">{{ ev.code }}</pre>
+                              <div v-else class="coverage-evidence-empty">证据内容{{ ev.status === 'unavailable' ? '不可用' : '缺失' }}</div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                      <div v-if="item.gold_evidence && item.gold_evidence.length" class="coverage-item-block">
+                        <div class="coverage-item-block-label">真实MR代码证据（{{ item.gold_evidence.length }}）</div>
+                        <div class="coverage-evidence-list">
+                          <div v-for="(ev, ei) in flatEvidence(item.gold_evidence)" :key="'gold-' + ei" class="coverage-evidence-row">
+                            <div class="coverage-evidence-body">
+                              <div class="coverage-evidence-file">
+                                <span v-if="ev.kind === 'addition' || ev.kind === 'deletion'" class="coverage-evidence-kind" :class="ev.kind === 'addition' ? 'ev-add' : 'ev-del'">{{ ev.kind === 'addition' ? '+' : '-' }}</span>
+                                {{ ev.file_path }}
+                              </div>
+                              <template v-if="isDiffEvidence(ev)">
+                                <div class="gh-diff coverage-evidence-diff">
+                                  <div class="gh-diff-pane">
+                                    <table class="gh-diff-table">
+                                      <tbody>
+                                      <template v-for="(row, ri) in getDiffRows(ev.code!)" :key="'l-' + ri">
+                                        <tr v-if="row.type !== 'meta'" :class="'gh-diff-row gh-diff-' + row.type">
+                                          <td class="gh-diff-lineno">{{ row.leftNum ?? '' }}</td>
+                                          <td class="gh-diff-left" :class="{ 'gh-diff-cell-del': row.type === 'del' }">
+                                            <span v-if="row.type === 'del'" class="gh-diff-sign">-</span>{{ row.leftContent }}
+                                          </td>
+                                        </tr>
+                                      </template>
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                  <div class="gh-diff-pane">
+                                    <table class="gh-diff-table">
+                                      <tbody>
+                                      <template v-for="(row, ri) in getDiffRows(ev.code!)" :key="'r-' + ri">
+                                        <tr v-if="row.type !== 'meta'" :class="'gh-diff-row gh-diff-' + row.type">
+                                          <td class="gh-diff-lineno">{{ row.rightNum ?? '' }}</td>
+                                          <td class="gh-diff-right" :class="{ 'gh-diff-cell-add': row.type === 'add' }">
+                                            <span v-if="row.type === 'add'" class="gh-diff-sign">+</span>{{ row.rightContent }}
+                                          </td>
+                                        </tr>
+                                      </template>
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                </div>
+                              </template>
+                              <pre v-else-if="ev.code" class="coverage-evidence-code">{{ ev.code }}</pre>
+                              <div v-else class="coverage-evidence-empty">证据内容{{ ev.status === 'unavailable' ? '不可用' : '缺失' }}</div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  <div v-if="!(coverageScoringBlocks && coverageScoringBlocks.features.length)" class="coverage-empty">暂无数据</div>
+                </div>
+                <!-- 小粒度特性 hunk_features -->
+                <div class="sug-section-title">小粒度特性</div>
+                <div class="coverage-item-list">
+                  <div v-for="(item, idx) in (coverageScoringBlocks?.hunk_features || [])" :key="'h' + idx" class="coverage-item" :class="{ expanded: coverageItemExpanded['h-' + idx] }">
+                    <div class="coverage-item-head" @click="toggleCoverageItem('h-' + idx)">
+                      <div class="coverage-item-content">
+                        <div class="coverage-item-name">
+                          <span v-if="item.feature_id" class="coverage-item-id">{{ item.feature_id }}</span>
+                          {{ item.title || item.description || '—' }}
+                        </div>
+                      </div>
+                      <button class="coverage-score-btn" :class="'score-' + scoreLevel(item.score)" :title="'得分 ' + scoreLabel(item.score)">
+                        {{ scoreLabel(item.score) }}
+                      </button>
+                      <i class="coverage-item-arrow" :class="{ open: coverageItemExpanded['h-' + idx] }"></i>
+                    </div>
+                    <div v-if="coverageItemExpanded['h-' + idx]" class="coverage-item-detail">
+                      <div v-if="item.description && item.title" class="coverage-item-block">
+                        <div class="coverage-item-block-label">描述</div>
+                        <div class="coverage-item-block-text">{{ item.description }}</div>
+                      </div>
+                      <div v-if="item.acceptance_criteria && item.acceptance_criteria.length" class="coverage-item-block">
+                        <div class="coverage-item-block-label">验收条件</div>
+                        <ul class="coverage-criteria-list">
+                          <li v-for="(ac, ai) in item.acceptance_criteria" :key="ai">{{ ac }}</li>
+                        </ul>
+                      </div>
+                      <div v-if="item.reason" class="coverage-item-block">
+                        <div class="coverage-item-block-label">判分依据</div>
+                        <div class="coverage-item-block-text">{{ item.reason }}</div>
+                      </div>
+                      <div v-if="item.generated_evidence && item.generated_evidence.length" class="coverage-item-block">
+                        <div class="coverage-item-block-label">{{ activeCoverageDetail.title }}场景代码证据（{{ item.generated_evidence.length }}）</div>
+                        <div class="coverage-evidence-list">
+                          <div v-for="(ev, ei) in flatEvidence(item.generated_evidence)" :key="'ge-' + ei" class="coverage-evidence-row">
+                            <div class="coverage-evidence-body">
+                              <div class="coverage-evidence-file">
+                                <span v-if="ev.kind === 'addition' || ev.kind === 'deletion'" class="coverage-evidence-kind" :class="ev.kind === 'addition' ? 'ev-add' : 'ev-del'">{{ ev.kind === 'addition' ? '+' : '-' }}</span>
+                                {{ ev.file_path }}
+                              </div>
+                              <template v-if="isDiffEvidence(ev)">
+                                <div class="gh-diff coverage-evidence-diff">
+                                  <div class="gh-diff-pane">
+                                    <table class="gh-diff-table">
+                                      <tbody>
+                                      <template v-for="(row, ri) in getDiffRows(ev.code!)" :key="'l-' + ri">
+                                        <tr v-if="row.type !== 'meta'" :class="'gh-diff-row gh-diff-' + row.type">
+                                          <td class="gh-diff-lineno">{{ row.leftNum ?? '' }}</td>
+                                          <td class="gh-diff-left" :class="{ 'gh-diff-cell-del': row.type === 'del' }">
+                                            <span v-if="row.type === 'del'" class="gh-diff-sign">-</span>{{ row.leftContent }}
+                                          </td>
+                                        </tr>
+                                      </template>
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                  <div class="gh-diff-pane">
+                                    <table class="gh-diff-table">
+                                      <tbody>
+                                      <template v-for="(row, ri) in getDiffRows(ev.code!)" :key="'r-' + ri">
+                                        <tr v-if="row.type !== 'meta'" :class="'gh-diff-row gh-diff-' + row.type">
+                                          <td class="gh-diff-lineno">{{ row.rightNum ?? '' }}</td>
+                                          <td class="gh-diff-right" :class="{ 'gh-diff-cell-add': row.type === 'add' }">
+                                            <span v-if="row.type === 'add'" class="gh-diff-sign">+</span>{{ row.rightContent }}
+                                          </td>
+                                        </tr>
+                                      </template>
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                </div>
+                              </template>
+                              <pre v-else-if="ev.code" class="coverage-evidence-code">{{ ev.code }}</pre>
+                              <div v-else class="coverage-evidence-empty">证据内容{{ ev.status === 'unavailable' ? '不可用' : '缺失' }}</div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                      <div v-if="item.gold_evidence && item.gold_evidence.length" class="coverage-item-block">
+                        <div class="coverage-item-block-label">真实MR代码证据（{{ item.gold_evidence.length }}）</div>
+                        <div class="coverage-evidence-list">
+                          <div v-for="(ev, ei) in flatEvidence(item.gold_evidence)" :key="'gold-' + ei" class="coverage-evidence-row">
+                            <div class="coverage-evidence-body">
+                              <div class="coverage-evidence-file">
+                                <span v-if="ev.kind === 'addition' || ev.kind === 'deletion'" class="coverage-evidence-kind" :class="ev.kind === 'addition' ? 'ev-add' : 'ev-del'">{{ ev.kind === 'addition' ? '+' : '-' }}</span>
+                                {{ ev.file_path }}
+                              </div>
+                              <template v-if="isDiffEvidence(ev)">
+                                <div class="gh-diff coverage-evidence-diff">
+                                  <div class="gh-diff-pane">
+                                    <table class="gh-diff-table">
+                                      <tbody>
+                                      <template v-for="(row, ri) in getDiffRows(ev.code!)" :key="'l-' + ri">
+                                        <tr v-if="row.type !== 'meta'" :class="'gh-diff-row gh-diff-' + row.type">
+                                          <td class="gh-diff-lineno">{{ row.leftNum ?? '' }}</td>
+                                          <td class="gh-diff-left" :class="{ 'gh-diff-cell-del': row.type === 'del' }">
+                                            <span v-if="row.type === 'del'" class="gh-diff-sign">-</span>{{ row.leftContent }}
+                                          </td>
+                                        </tr>
+                                      </template>
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                  <div class="gh-diff-pane">
+                                    <table class="gh-diff-table">
+                                      <tbody>
+                                      <template v-for="(row, ri) in getDiffRows(ev.code!)" :key="'r-' + ri">
+                                        <tr v-if="row.type !== 'meta'" :class="'gh-diff-row gh-diff-' + row.type">
+                                          <td class="gh-diff-lineno">{{ row.rightNum ?? '' }}</td>
+                                          <td class="gh-diff-right" :class="{ 'gh-diff-cell-add': row.type === 'add' }">
+                                            <span v-if="row.type === 'add'" class="gh-diff-sign">+</span>{{ row.rightContent }}
+                                          </td>
+                                        </tr>
+                                      </template>
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                </div>
+                              </template>
+                              <pre v-else-if="ev.code" class="coverage-evidence-code">{{ ev.code }}</pre>
+                              <div v-else class="coverage-evidence-empty">证据内容{{ ev.status === 'unavailable' ? '不可用' : '缺失' }}</div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  <div v-if="!(coverageScoringBlocks && coverageScoringBlocks.hunk_features.length)" class="coverage-empty">暂无数据</div>
+                </div>
+              </template>
+            </div>
+          </div>
+        </div>
+      </transition>
+      <!-- 知识追溯片段详情弹窗 -->
+      <transition name="sug-detail-fade">
+        <div v-if="activeTraceItem" class="sug-detail-overlay" @click.self="closeTraceItem">
+          <div class="sug-detail-modal trace-item-modal is-draggable" :style="{ transform: `translate(${modalDragOffsets.traceItem.x}px, ${modalDragOffsets.traceItem.y}px)` }">
+            <div class="sug-detail-header" @mousedown="startModalDrag('traceItem', $event)">
+              <h3 class="sug-detail-title">
+                <span class="trace-ktype-pill" :class="activeTraceItem.sourceClass">{{ activeTraceItem.sourceLabel }}</span>
+                {{ activeTraceItem.name }}
+                <span class="sug-detail-title-sub">{{ activeTraceItem.laneLabel }}</span>
+              </h3>
+              <button class="sug-detail-close" @click="closeTraceItem">&times;</button>
+            </div>
+            <div class="sug-detail-body">
+              <template v-if="activeTraceItem.fragments.length > 1">
+                <div v-for="(frag, fi) in activeTraceItem.fragments" :key="'frag-' + fi" class="trace-frag-block">
+                  <div class="sug-section-title">片段 {{ fi + 1 }}</div>
+                  <pre class="sug-pre">{{ frag }}</pre>
+                </div>
+              </template>
+              <template v-else>
+                <div class="sug-section-title">知识内容</div>
+                <pre class="sug-pre">{{ activeTraceItem.fragments[0] }}</pre>
+              </template>
+            </div>
+          </div>
+        </div>
+      </transition>
+
+      <!-- 代码对比放大全屏（左/右两栏一起看） -->
+      <transition name="sug-detail-fade">
+        <div v-if="fullscreenDiff" class="sug-detail-overlay no-blur" @click.self="fullscreenDiff = null">
+          <div class="sug-detail-modal diff-fullscreen-modal is-draggable" :style="{ transform: `translate(${modalDragOffsets.fullscreenDiff.x}px, ${modalDragOffsets.fullscreenDiff.y}px)` }">
+            <div class="sug-detail-header" @mousedown="startModalDrag('fullscreenDiff', $event)">
+              <h3 class="sug-detail-title">代码生成对比 · {{ fullscreenDiff.label }}</h3>
+              <button class="sug-detail-close" @click="fullscreenDiff = null">&times;</button>
+            </div>
+            <div class="sug-detail-body diff-fullscreen-body">
+              <div class="gh-diff">
+                <div class="gh-diff-pane">
+                  <table class="gh-diff-table">
+                    <tbody>
+                    <template v-for="(row, ri) in getDiffRows(fullscreenDiff.diffContent)" :key="ri">
+                      <tr v-if="row.type !== 'meta'" :class="'gh-diff-row gh-diff-' + row.type">
+                        <td class="gh-diff-lineno">{{ row.leftNum ?? '' }}</td>
+                        <td class="gh-diff-left" :class="{ 'gh-diff-cell-del': row.type === 'del' }">
+                          <span v-if="row.type === 'del'" class="gh-diff-sign">-</span>{{ row.leftContent }}
+                        </td>
+                      </tr>
+                    </template>
+                    </tbody>
+                  </table>
+                </div>
+                <div class="gh-diff-pane">
+                  <table class="gh-diff-table">
+                    <tbody>
+                    <template v-for="(row, ri) in getDiffRows(fullscreenDiff.diffContent)" :key="ri">
+                      <tr v-if="row.type !== 'meta'" :class="'gh-diff-row gh-diff-' + row.type">
+                        <td class="gh-diff-lineno">{{ row.rightNum ?? '' }}</td>
+                        <td class="gh-diff-right" :class="{ 'gh-diff-cell-add': row.type === 'add' }">
+                          <span v-if="row.type === 'add'" class="gh-diff-sign">+</span>{{ row.rightContent }}
+                        </td>
+                      </tr>
+                    </template>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </transition>
+
+      <!-- 单个 Skill 的三个模式结果 -->
+      <Teleport to="body">
+        <transition name="drawer-slide">
+          <div v-if="skillDrawerVisible" class="drawer-mask" @click.self="closeSkillDrawer">
+            <aside ref="skillDrawerPanel" class="drawer-panel drawer-panel--skill" role="dialog" aria-modal="true" aria-labelledby="skill-eval-title" tabindex="-1" @keydown.esc.stop="closeSkillDrawer" @keydown.tab="trapSkillDrawerFocus">
+              <header class="skill-drawer-header">
+                <div class="skill-drawer-heading">
+                  <p>Skill 评测结果</p>
+                  <h3 id="skill-eval-title">{{ activeSkill?.skill_name || activeSkill?.name || '未命名 Skill' }}</h3>
+                </div>
+                <span v-if="activeSkill && !hasSkillMatchError(activeSkill)" class="status-pill" :class="activeSkill.status">{{ skillStatusLabel(activeSkill.status) }}</span>
+                <button type="button" class="drawer-close" aria-label="关闭 Skill 评测结果" @click="closeSkillDrawer">×</button>
+              </header>
+              <template v-if="activeSkill && activeSkillResult">
+                <div class="skill-mode-switcher" role="group" aria-label="选择评测模式">
+                  <button v-for="mode in skillEvalModes" :key="mode.key" type="button" class="skill-mode-tab"
+                          :class="skillModeClass(mode.key)" :aria-pressed="activeSkillMode === mode.key"
+                          aria-controls="skill-mode-results" @click="selectSkillResultMode(mode.key)">
+                    <span>{{ mode.label }}</span>
+                    <span v-if="!hasSkillMatchError(activeSkill)" class="skill-mode-status" :class="skillModeResult(activeSkill, mode.key)?.status || 'not_evaluated'">
+                      {{ skillModeStatusLabel(skillModeResult(activeSkill, mode.key)?.status || 'not_evaluated') }}
+                    </span>
+                  </button>
+                </div>
+                <div ref="skillDrawerBody" class="drawer-body skill-drawer-body" tabindex="0" aria-label="评测结果滚动区域" :aria-busy="skillResultsLoading">
+                  <div v-if="skillResultsError" class="skill-state skill-state--error" role="alert">{{ skillResultsError }}</div>
+                  <section id="skill-mode-results" class="skill-mode-panel" :class="skillModeClass(activeSkillMode)" :aria-label="skillModeLabel(activeSkillMode) + '结果'">
+                    <p v-if="hasSkillMatchError(activeSkill)" class="skill-state skill-state--error" role="alert">{{ activeSkill.match_error || '评测记录关联异常，请检查 Skill 名称。' }}</p>
+                    <template v-else>
+                      <div v-if="activeSkillResult.result?.version || activeSkillResult.result?.created_at || activeSkillResult.result?.updated_at || activeSkillResult.reportVersion" class="skill-report-meta">
+                        <div class="skill-task-meta">
+                          <span v-if="activeSkillResult.result?.version">评测版本 <strong>{{ activeSkillResult.result.version }}</strong></span>
+                          <span v-if="activeSkillResult.result?.created_at">开始时间 <strong>{{ activeSkillResult.result.created_at }}</strong></span>
+                          <span v-else-if="activeSkillResult.result?.updated_at">更新时间 <strong>{{ activeSkillResult.result.updated_at }}</strong></span>
+                        </div>
+                        <label v-if="activeSkillResult.reports.length > 1" class="skill-report-version-picker">
+                          报告版本
+                          <select :value="activeSkillResult.reportVersion" @change="selectSkillReportVersion(activeSkill.skill_id, ($event.target as HTMLSelectElement).value)">
+                            <option v-for="report in activeSkillResult.reports" :key="report.version" :value="report.version">{{ report.version || '当前版本' }}</option>
+                          </select>
+                        </label>
+                        <span v-else-if="activeSkillResult.reportVersion && activeSkillResult.reportVersion !== activeSkillResult.result?.version">
+                          报告版本 <strong>{{ activeSkillResult.reportVersion }}</strong>
+                        </span>
+                      </div>
+                      <p v-if="isAwaitingSkillSource(activeSkill.skill_id, activeSkillMode)" class="skill-report-notice" role="status">本次已提交，正在等待新记录。下方可能仍为上次评测结果。</p>
+                      <section v-if="!activeSkillReport && activeSkillGlance.length && (skillDetailLoading || activeSkillResult.result?.report_status === 'pending')" class="skill-report-section">
+                        <h4 class="skill-report-section-head">结果概览</h4>
+                        <dl class="skill-report-summary">
+                          <div v-for="entry in activeSkillGlance" :key="entry.key" class="skill-report-metric">
+                            <dt>{{ entry.label }}</dt>
+                            <dd><strong>{{ entry.value }}</strong><small v-if="entry.detail">（{{ entry.detail }}）</small></dd>
+                          </div>
+                        </dl>
+                      </section>
+                      <div v-if="!activeSkillReport" class="skill-state skill-report-section" :class="{ 'skill-state--error': activeSkillResult.result?.status === 'failed' || activeSkillResult.result?.report_status === 'error' }" role="status">
+                        {{ skillDetailLoading && !skillDetail ? '正在加载报告…' : skillModeNotice(activeSkillResult.result) }}
+                        <button v-if="activeSkillResult.result?.report_status === 'pending'" type="button" class="skill-text-button" :disabled="skillDetailLoading" @click="loadActiveSkillReport()">立即刷新</button>
+                        <button v-if="!skillDetailLoading && activeSkillResult.result?.report_status === 'error'" type="button" class="skill-text-button" @click="retrySkillDetail()">重试</button>
+                      </div>
+                      <template v-else :key="activeSkillMode + ':' + activeSkillResult.reportVersion">
+                        <section v-if="activeSkillReport.primaryMetrics.length || activeSkillReport.notes.length || activeSkillReport.triggerStats?.groups.length" class="skill-report-section">
+                          <h4 class="skill-report-section-head">结果概览</h4>
+                          <div class="skill-report-overview">
+                            <dl v-if="activeSkillReport.primaryMetrics.length" class="skill-report-summary">
+                              <div v-for="entry in activeSkillReport.primaryMetrics" :key="entry.key" class="skill-report-metric">
+                                <dt>{{ entry.label }}</dt>
+                                <dd><strong>{{ entry.value }}</strong><small v-if="entry.detail">（{{ entry.detail }}）</small></dd>
+                              </div>
+                            </dl>
+                            <dl v-if="activeSkillReport.otherMetrics.length" class="skill-report-secondary">
+                              <div v-for="entry in activeSkillReport.otherMetrics" :key="entry.key">
+                                <dt>{{ entry.label }}</dt>
+                                <dd>{{ entry.value }}<small v-if="entry.detail">（{{ entry.detail }}）</small></dd>
+                              </div>
+                            </dl>
+                            <div v-if="activeSkillReport.triggerStats?.groups.length" class="skill-trigger-breakdown">
+                              <span v-for="group in activeSkillReport.triggerStats.groups" :key="group.type">{{ group.label }} <strong>通过 {{ group.passed }} / {{ group.total }}</strong></span>
+                            </div>
+                            <p v-if="activeSkillReport.triggerStats?.unknown" class="skill-report-note">未判定用例不计入通过率。</p>
+                            <dl v-if="activeSkillReport.notes.length" class="skill-report-fields">
+                              <div v-for="entry in activeSkillReport.notes" :key="entry.key" class="skill-report-field"><dt>{{ entry.label }}</dt><dd>{{ entry.value }}</dd></div>
+                            </dl>
+                          </div>
+                        </section>
+                        <p v-if="activeSkillReport.triggerStats?.available === false" class="skill-report-notice">报告暂未提供可用于统计的用例数据。</p>
+
+                        <section v-if="activeSkillReport.triggerCases.length" class="skill-report-section">
+                          <h4 class="skill-report-section-head">触发用例 <span>{{ activeSkillReport.triggerCases.length }} 条</span></h4>
+                          <div class="skill-case-row skill-case-trigger skill-case-columns" aria-hidden="true">
+                            <span>测试任务</span><span>用例类型</span><span>预期触发</span><span>实际触发</span><span>判定</span>
+                          </div>
+                          <component v-for="item in activeSkillReport.triggerCases" :is="item.fields.length ? 'details' : 'div'" :key="item.index" class="skill-report-row">
+                            <component :is="item.fields.length ? 'summary' : 'div'" class="skill-report-row-head skill-case-row skill-case-trigger">
+                              <span class="skill-case-title">{{ item.title }}</span>
+                              <span class="skill-case-cell skill-case-type"><span class="skill-visually-hidden">用例类型 </span>{{ item.type }}</span>
+                              <span class="skill-case-cell skill-case-expected"><span class="skill-case-label">预期 </span>{{ item.expected }}</span>
+                              <span class="skill-case-cell skill-case-actual"><span class="skill-case-label">实际 </span>{{ item.actual }}</span>
+                              <span class="skill-case-verdict" :class="item.verdict"><span class="skill-visually-hidden">判定 </span>{{ item.verdictLabel }}</span>
+                            </component>
+                            <dl v-if="item.fields.length" class="skill-report-row-body skill-report-fields">
+                              <div v-for="field in item.fields" :key="field.key" class="skill-report-field"><dt>{{ field.label }}</dt><dd>{{ field.value }}</dd></div>
+                            </dl>
+                          </component>
+                        </section>
+
+                        <section v-if="activeSkillReport.qualityCases.length" class="skill-report-section">
+                          <h4 class="skill-report-section-head">质量用例 <span>{{ activeSkillReport.qualityCases.length }} 条</span></h4>
+                          <div class="skill-case-row skill-case-columns" aria-hidden="true">
+                            <span>测试任务</span><span>得分</span><span>判定</span><span>检查点通过</span>
+                          </div>
+                          <component v-for="item in activeSkillReport.qualityCases" :is="item.hasDetails ? 'details' : 'div'" :key="item.index" class="skill-report-row">
+                            <component :is="item.hasDetails ? 'summary' : 'div'" class="skill-report-row-head skill-case-row">
+                              <span class="skill-case-title">{{ item.title }}</span>
+                              <span class="skill-case-cell skill-case-score"><span class="skill-case-label">得分 </span><strong>{{ item.score }}</strong></span>
+                              <span class="skill-case-verdict" :class="item.verdict"><span class="skill-visually-hidden">判定 </span>{{ item.verdictLabel }}</span>
+                              <span class="skill-case-cell skill-case-assertions"><span class="skill-case-label">检查点通过 </span>{{ item.assertionSummary }}</span>
+                            </component>
+                            <div v-if="item.hasDetails" class="skill-report-row-body">
+                              <div v-if="item.caseId || item.duration" class="skill-task-meta">
+                                <span v-if="item.caseId">用例 ID {{ item.caseId }}</span><span v-if="item.duration">耗时 {{ item.duration }}</span>
+                              </div>
+                              <dl v-if="item.fields.length" class="skill-report-fields">
+                                <div v-for="field in item.fields" :key="field.key" class="skill-report-field"><dt>{{ field.label }}</dt><dd>{{ field.value }}</dd></div>
+                              </dl>
+                              <section v-if="item.assertions.length" class="skill-report-subsection">
+                                <h5>检查点判定 <span>{{ item.assertions.length }} 条</span></h5>
+                                <div class="skill-assertion-list">
+                                  <article v-for="(assertion, index) in item.assertions" :key="index" class="skill-assertion">
+                                    <div class="skill-assertion-heading">
+                                      <span class="skill-case-verdict" :class="assertion.verdict">{{ assertion.verdictLabel }}</span>
+                                      <span v-if="assertion.priority !== '—'" class="skill-report-note">{{ assertion.priority }}</span>
+                                      <strong>{{ assertion.checkPoint }}</strong>
+                                    </div>
+                                    <p v-if="assertion.reason">{{ assertion.reason }}</p>
+                                    <div v-if="assertion.confidence !== null || assertion.evidenceTurn !== null" class="skill-task-meta">
+                                      <span v-if="assertion.confidence !== null">置信度 {{ assertion.confidence }}</span>
+                                      <span v-if="assertion.evidenceTurn !== null">证据回合 {{ assertion.evidenceTurn }}</span>
+                                    </div>
+                                  </article>
+                                </div>
+                              </section>
+                              <section v-else-if="item.expectItems.length" class="skill-report-subsection">
+                                <h5>预期检查点</h5>
+                                <ul class="skill-report-actions"><li v-for="(point, index) in item.expectItems" :key="index">{{ point }}</li></ul>
+                              </section>
+                            </div>
+                          </component>
+                        </section>
+
+                        <section v-if="activeSkillReport.dimensions.length" class="skill-report-section">
+                          <h4 class="skill-report-section-head">评分维度 <span>{{ activeSkillReport.dimensions.length }} 项</span></h4>
+                          <component v-for="(dimension, index) in activeSkillReport.dimensions" :is="dimension.hasDetails ? 'details' : 'div'" :key="index" class="skill-report-row">
+                            <component :is="dimension.hasDetails ? 'summary' : 'div'" class="skill-report-row-head skill-dimension-row">
+                              <strong>{{ dimension.title }}</strong>
+                              <span class="skill-dimension-score">得分 <strong>{{ dimension.score }}</strong></span>
+                            </component>
+                            <div v-if="dimension.hasDetails" class="skill-report-row-body">
+                              <dl v-if="dimension.extra.length" class="skill-report-fields">
+                                <div v-for="entry in dimension.extra" :key="entry.key" class="skill-report-field"><dt>{{ entry.label }}</dt><dd>{{ entry.value }}</dd></div>
+                              </dl>
+                              <section v-for="group in dimension.groups" :key="group.key" class="skill-report-subsection">
+                                <h5>{{ group.label }} <span>{{ group.items.length }} 条</span></h5>
+                                <article v-for="item in group.items" :key="item.index" class="skill-dimension-item">
+                                  <strong>{{ item.title }}</strong>
+                                  <dl v-if="item.fields.length" class="skill-report-fields">
+                                    <div v-for="entry in item.fields" :key="entry.key" class="skill-report-field"><dt>{{ entry.label }}</dt><dd>{{ entry.value }}</dd></div>
+                                  </dl>
+                                </article>
+                              </section>
+                              <section v-if="dimension.actions.length" class="skill-report-subsection">
+                                <h5>改进建议</h5>
+                                <ul class="skill-report-actions"><li v-for="action in dimension.actions" :key="action">{{ action }}</li></ul>
+                              </section>
+                            </div>
+                          </component>
+                        </section>
+
+                        <section v-for="group in activeSkillReport.groups" :key="group.key" class="skill-report-section">
+                          <h4 class="skill-report-section-head">{{ group.label }} <span>{{ group.items.length }} 条</span></h4>
+                          <component v-for="item in group.items" :is="item.fields.length ? 'details' : 'div'" :key="item.index" class="skill-report-row">
+                            <component :is="item.fields.length ? 'summary' : 'div'" class="skill-report-row-head skill-finding-row">
+                              <span>{{ item.title }}</span>
+                            </component>
+                            <dl v-if="item.fields.length" class="skill-report-row-body skill-report-fields">
+                              <div v-for="entry in item.fields" :key="entry.key" class="skill-report-field"><dt>{{ entry.label }}</dt><dd>{{ entry.value }}</dd></div>
+                            </dl>
+                          </component>
+                        </section>
+
+                        <section v-if="activeSkillReport.actions.length" class="skill-report-section">
+                          <h4 class="skill-report-section-head">改进建议</h4>
+                          <ul class="skill-report-actions skill-report-actions--section">
+                            <li v-for="action in activeSkillReport.actions" :key="action">{{ action }}</li>
+                          </ul>
+                        </section>
+
+                        <details v-if="activeSkillReport.supplements.length" class="skill-report-section skill-report-appendix" :open="!activeSkillReport.hasMainContent">
+                          <summary class="skill-report-section-head skill-report-row-head"><h4>补充信息</h4></summary>
+                          <div class="skill-report-row-body">
+                            <section v-for="section in activeSkillReport.supplements" :key="section.key" class="skill-report-subsection">
+                              <h5>{{ section.label }}</h5>
+                              <dl class="skill-report-fields">
+                                <div v-for="entry in section.entries" :key="entry.key" class="skill-report-field"><dt>{{ entry.label }}</dt><dd>{{ entry.value }}</dd></div>
+                              </dl>
+                            </section>
+                          </div>
+                        </details>
+                        <p v-else-if="!activeSkillReport.hasMainContent" class="skill-state skill-report-section">报告暂未提供指标或明细。</p>
+                      </template>
+                    </template>
+                  </section>
+                </div>
+              </template>
+            </aside>
+          </div>
+        </transition>
+      </Teleport>
+
+    </template>
+
+    <section v-else class="section lifecycle-placeholder">
+      <p class="empty-text">请先在上方选择部门、产品或 PDU，查看评测信息。</p>
+    </section>
+
+    <!-- 新建评测任务弹窗 -->
+    <div v-if="evalModalVisible" class="eval-modal-overlay" @click.self="closeEvalModal">
+      <div class="eval-modal" :class="{ 'eval-modal--skill': evalForm.taskType === 'skill' }">
+        <div class="eval-modal-head">
+          <div class="eval-modal-heading">
+            <h3>{{ evalForm.taskType === 'skill' ? '发起 Skill 评测' : '新建评测任务' }}</h3>
+          </div>
+          <button type="button" class="eval-modal-close" aria-label="关闭" @click="closeEvalModal">&times;</button>
+        </div>
+        <div class="eval-modal-body">
+          <!-- 知识增益评测仍保留任务名称 -->
+          <div v-if="evalForm.taskType !== 'skill'" class="eval-modal-field">
+            <label class="eval-modal-label">
+              任务名称 <span class="eval-required">*</span>
+            </label>
+            <input
+                v-model="evalForm.taskName"
+                class="eval-mr-input eval-task-name-input"
+                placeholder="请输入任务名称"
+                maxlength="100"
+            />
+          </div>
+
+          <!-- 知识增益评测类型 -->
+          <div v-if="evalForm.taskType !== 'skill'" class="eval-modal-field">
+            <label class="eval-modal-label">
+              任务类型 <span class="eval-required">*</span>
+            </label>
+            <div class="eval-task-type-list">
+              <label
+                  v-for="t in evalTaskTypes.filter(item => item.key !== 'skill')"
+                  :key="t.key"
+                  class="eval-task-type-card"
+                  :class="{ active: evalForm.taskType === t.key, disabled: t.disabled }"
+              >
+                <input
+                    type="radio"
+                    name="eval-task-type"
+                    :value="t.key"
+                    v-model="evalForm.taskType"
+                    :disabled="t.disabled"
+                />
+                <span class="eval-task-type-card-title">{{ t.label }}</span>
+                <span class="eval-task-type-card-desc">{{ t.desc }}</span>
+                <span v-if="t.disabled" class="eval-task-type-card-tip">{{ t.tip }}</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- 代码生成场景 / 测试生成场景：MR链接 + 评测模式 -->
+          <template v-if="evalForm.taskType === 'code_gen' || evalForm.taskType === 'test_gen'">
+            <div class="eval-modal-field">
+              <label class="eval-modal-label">
+                MR链接 <span class="eval-required">*</span>
+              </label>
+              <input
+                  v-model="evalForm.taskSource"
+                  class="eval-mr-input"
+                  placeholder="https://code.example.com/repo/feature-xxx/-/merge_requests/123"
+              />
+            </div>
+
+            <div class="eval-modal-field">
+              <label class="eval-modal-label">
+                评测模式 <span class="eval-required">*</span>
+              </label>
+              <div class="eval-mode-list">
+                <label
+                    v-for="mode in evalModes"
+                    :key="mode.key"
+                    class="eval-mode-item"
+                    :class="{ disabled: mode.disabled }"
+                >
+                  <input
+                      type="checkbox"
+                      :checked="isModeChecked(mode.key)"
+                      :disabled="mode.disabled"
+                      @change="toggleMode(mode.key)"
+                  />
+                  <span class="eval-mode-label">{{ mode.label }}</span>
+                  <span v-if="mode.disabled" class="eval-mode-tag">默认必选</span>
+                </label>
+              </div>
+            </div>
+          </template>
