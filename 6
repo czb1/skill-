@@ -1,0 +1,1112 @@
+function toggleMode(key: string) {
+  const k = key as 'work_knowledge' | 'product_knowledge' | 'field_knowledge' | 'full';
+  if (k === 'full') return;
+  if (evalForm.modes.has(k)) evalForm.modes.delete(k);
+  else evalForm.modes.add(k);
+}
+function submitEvalTask() {
+  if (evalForm.taskType === 'skill') { void submitSkillEvaluation(); return; }
+  // 提交中直接忽略，防止连点重复触发任务
+  if (evalSubmitting.value) return;
+  // 任务名称不做校验：可为空（后端兜底命名）、允许重名，仅去除首尾空白
+  const taskName = evalForm.taskName.trim();
+  if (!evalForm.taskType) {
+    alert('请选择任务类型');
+    return;
+  }
+  const taskSource = evalForm.taskSource.trim();
+
+  const modes = Array.from(evalForm.modes);
+  // MR链接必填校验
+  if (evalForm.taskType === 'code_gen' || evalForm.taskType === 'test_gen') {
+    if (!taskSource) {
+      alert('请填写MR链接');
+      return;
+    }
+  }
+  // 评测模式必选校验
+  if (!modes.length) {
+    alert('请至少选择一个评测模式');
+    return;
+  }
+  evalSubmitting.value = true;
+  kcService.createEvalTask({
+    task_type: evalForm.taskType,
+    trigger_mode: 'manual',
+    task_name: taskName,
+    task_source: taskSource || undefined,
+    modes,
+    dept_name: props.scope?.deptId || undefined,
+    product_id: props.scope?.productId || undefined,
+    pdu_name: props.scope?.pdu || undefined,
+    has_reflow: evalForm.hasReflow ? 1 : 0,
+    // creator 不传，由后端从请求 cookie 解析当前登录用户工号自动填充，兜底 "system"
+  }).then(res => {
+    evalModalVisible.value = false;
+    // 新建后重置到第一页并重新加载列表
+    evalPage.value = 1;
+    evalJumpPage.value = 1;
+    loadEvalData();
+  }).catch(err => {
+    console.error('新建评测任务失败', err);
+    alert('新建评测任务失败：' + (err?.message || err));
+  }).finally(() => {
+    evalSubmitting.value = false;
+  });
+}
+
+// ============== helpers ==============
+function pct(v: number | null | undefined): string {
+  if (v === null || v === undefined) return '—';
+  // 功能覆盖率统一保留 2 位小数（与知识回流改进效果表精度一致）
+  return (v * 100).toFixed(2) + '%';
+}
+function fmtDur(sec: number | null | undefined): string {
+  if (sec === null || sec === undefined) return '—';
+  // 先对总秒数取整再拆分，避免小数秒（如 3599.7）导致 Math.round(sec % 60) 得到 60 的非法格式
+  sec = Math.round(sec);
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (h > 0) return `${h}h${m.toString().padStart(2, '0')}m${s.toString().padStart(2, '0')}s`;
+  return `${m}m${s.toString().padStart(2, '0')}s`;
+}
+function fmtToken(v: number | null | undefined): string {
+  if (v === null || v === undefined) return '—';
+  return (v / 1000).toFixed(1) + 'K';
+}
+
+// ============== 指标对比 ==============
+function evalDiff(r: EvalRow, kind: MetricKind, scene: SceneKey): number {
+  return r.metrics[scene][kind] - r.metrics.baseline[kind];
+}
+function isImprovement(kind: MetricKind, diff: number): boolean {
+  if (kind === 'coverage') return diff > 0;
+  return diff < 0;
+}
+function fmtDiff(kind: MetricKind, diff: number): string {
+  if (kind === 'coverage') {
+    const v = diff * 100;
+    const sign = v > 0 ? '+' : '';
+    return `${sign}${v.toFixed(1)}pp`;
+  }
+  if (kind === 'token') {
+    const k = diff / 1000;
+    const sign = k > 0 ? '+' : '';
+    return `${sign}${k.toFixed(1)}K`;
+  }
+  const sign = diff > 0 ? '+' : '';
+  return `${sign}${Math.round(diff)}s`;
+}
+function diffArrow(diff: number): string {
+  if (diff > 0) return '▲';
+  if (diff < 0) return '▼';
+  return '–';
+}
+
+// 知识增益列：full 相对 baseline 的功能覆盖率差值（pp）
+// 处理中/失败 或 full/baseline 场景未评测时返回 null，展示 —
+function gainInfo(r: EvalRow): { text: string; cls: string } | null {
+  if (r.status !== 'done') return null;
+  if (!isSceneDone(r, 'full') || !isSceneDone(r, 'baseline')) return null;
+  const diff = (r.metrics.full.coverage - r.metrics.baseline.coverage) * 100;
+  const text = `${Math.abs(diff).toFixed(1)}pp`;
+  if (diff > 0) return { text, cls: 'gain-up' };
+  if (diff < 0) return { text, cls: 'gain-down' };
+  return { text, cls: 'gain-flat' };
+}
+
+// 回流增益比列：知识改进后(improved) 相对 知识改进前(before_improved) 的功能覆盖率差值（pp）
+function reflowGainInfo(r: EvalRow): { text: string; cls: string } | null {
+  if (r.status !== 'done') return null;
+  if (!isSceneDone(r, 'before_improved') || !isSceneDone(r, 'improved')) return null;
+  const diff = (r.metrics.improved.coverage - r.metrics.before_improved.coverage) * 100;
+  const text = `${Math.abs(diff).toFixed(1)}pp`;
+  if (diff > 0) return { text, cls: 'gain-up' };
+  if (diff < 0) return { text, cls: 'gain-down' };
+  return { text, cls: 'gain-flat' };
+}
+
+// 创建人展示：system / - 归一为 -，否则 creator_name + creator 空格拼接
+function fmtCreator(r: EvalRow): string {
+  if (r.creator === 'system' || r.creator === '-') return '-';
+  return [r.creator_name, r.creator].filter(Boolean).join(' ') || '-';
+}
+
+const evalRows = ref<EvalRow[]>([]);
+
+// ============== 筛选 ==============
+const evalFilter = reactive({ reqTitle: '', status: '', reflowStatus: '', creator: '', aiUsage: '', reflowAnalysisStatus: '' });
+
+// ---- 需求/DTS / 版本名称：远程搜索下拉（防抖 300ms 调 options 接口） ----
+function createRemoteOptionSearch(fetcher: (keyword?: string) => Promise<string[]>) {
+  const state = reactive({ text: '', options: [] as string[], loading: false });
+  let timer: number | undefined;
+  let seq = 0;
+  async function loadOptions() {
+    const mySeq = ++seq;
+    state.loading = true;
+    try {
+      const list = await fetcher(state.text.trim() || undefined);
+      if (mySeq === seq) state.options = list || [];
+    } catch {
+      if (mySeq === seq) state.options = [];
+    } finally {
+      if (mySeq === seq) state.loading = false;
+    }
+  }
+  return {
+    state,
+    onInput() {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(loadOptions, 300);
+    },
+    reload: loadOptions,
+    pick(opt: string) { state.text = opt; onFilterChange(); },
+    reset() { state.text = ''; state.options = []; window.clearTimeout(timer); },
+  };
+}
+// 透传当前组织维度给 Options 接口：候选永远落在列表可筛范围内，避免"下拉搜得到、列表筛不出"
+const reqCodeSearch = createRemoteOptionSearch(keyword => kcService.getEvalReqCodeOptions(keyword, 20, scopeFilterParams()));
+const versionNameSearch = createRemoteOptionSearch(keyword => kcService.getEvalVersionNameOptions(keyword, 20, scopeFilterParams()));
+
+// ---- 表头筛选弹层（漏斗图标触发，fixed 定位） ----
+type ThEnumFilterKey = 'status' | 'aiUsage' | 'reflowAnalysisStatus';
+type ThFilterKey = ThEnumFilterKey | 'task' | 'reqCode' | 'versionName';
+const thFilter = reactive({ open: '' as ThFilterKey | '', pos: { left: 0, top: 0 } });
+const thFilterStyle = computed(() => ({ left: `${thFilter.pos.left}px`, top: `${thFilter.pos.top}px` }));
+const THF_POP_WIDTH = 220;
+const thEnumOptions: Record<ThEnumFilterKey, { value: string; label: string }[]> = {
+  status: [{ value: '', label: '全部' }, { value: 'processing', label: '进行中' }, { value: 'done', label: '已完成' }, { value: 'failed', label: '失败' }],
+  aiUsage: [{ value: '', label: '全部' }, { value: 'vibecoding', label: 'vibecoding' }, { value: 'sdd', label: 'sdd' }],
+  // 接口文档仅定义 done 一种取值
+  reflowAnalysisStatus: [{ value: '', label: '全部' }, { value: 'done', label: '已完成' }],
+};
+const isThEnumFilter = computed(() => (['status', 'aiUsage', 'reflowAnalysisStatus'] as string[]).includes(thFilter.open));
+const thEnumValue = computed<Record<ThEnumFilterKey, string>>(() => ({
+  status: evalFilter.status,
+  aiUsage: evalFilter.aiUsage,
+  reflowAnalysisStatus: evalFilter.reflowAnalysisStatus,
+}));
+const thRemote = computed(() => (thFilter.open === 'reqCode' ? reqCodeSearch : versionNameSearch));
+
+function openThFilter(key: ThFilterKey, e: MouseEvent) {
+  if (thFilter.open === key) { thFilter.open = ''; return; }
+  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+  // 宽度固定 220px，右缘溢出时向左收
+  thFilter.pos.left = Math.max(8, Math.min(rect.left, window.innerWidth - THF_POP_WIDTH - 8));
+  thFilter.pos.top = rect.bottom + 6;
+  thFilter.open = key;
+}
+function closeThFilter() { thFilter.open = ''; }
+function applyThFilter() { thFilter.open = ''; onFilterChange(); }
+// 清除当前列（需求/DTS 或 版本名称）的筛选（弹层保持打开，方便重新输入）
+function clearThRemoteInput() {
+  thRemote.value.reset();
+  onFilterChange();
+}
+function pickThEnum(v: string) {
+  const key = thFilter.open as ThEnumFilterKey;
+  if (key === 'status') evalFilter.status = v;
+  else if (key === 'aiUsage') evalFilter.aiUsage = v;
+  else if (key === 'reflowAnalysisStatus') evalFilter.reflowAnalysisStatus = v;
+  thFilter.open = '';
+  onFilterChange();
+}
+// 全局 mousedown：点击弹层与漏斗图标以外区域时关闭
+function onThFilterGlobalMouseDown(e: MouseEvent) {
+  if (!thFilter.open) return;
+  const target = e.target as HTMLElement;
+  if (target.closest('.thf-pop') || target.closest('.thf-icon')) return;
+  thFilter.open = '';
+}
+
+// ============== 分页 ==============
+const evalPage = ref(1);
+const evalPageSize = ref(10);
+const evalTotal = ref(0);
+const evalJumpPage = ref(1);
+const evalTotalPages = computed(() => Math.max(1, Math.ceil(evalTotal.value / evalPageSize.value)));
+const evalPageNumbers = computed<(number | string)[]>(() => {
+  const total = evalTotalPages.value;
+  const cur = evalPage.value;
+  if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1);
+  const pages: (number | string)[] = [1];
+  if (cur > 4) pages.push('...');
+  const start = Math.max(2, cur - 1);
+  const end = Math.min(total - 1, cur + 1);
+  for (let i = start; i <= end; i++) pages.push(i);
+  if (cur < total - 3) pages.push('...');
+  pages.push(total);
+  return pages;
+});
+
+// ============== 后端数据转换 ==============
+// 后端 metrics 为扁平数组 [{scene, metric_key, metric_value}]，coverage 存百分比数值；
+// 前端 metrics 为嵌套对象 {scene: {coverage(0~1), token, duration}}
+// 消融实验 5 个场景非必做，未做的场景后端不返回数据，此处用空对象填充并记录在 doneScenes 中。
+function buildMetricsFromApi(apiMetrics: EvalMetricRow[] | undefined): EvalRow['metrics'] {
+  const empty: EvalMetrics = { coverage: 0, token: 0, duration: 0 };
+  const result: EvalRow['metrics'] = {
+    baseline: { ...empty }, work_knowledge: { ...empty }, product_knowledge: { ...empty },
+    field_knowledge: { ...empty }, full: { ...empty }, before_improved: { ...empty }, improved: { ...empty },
+  };
+  if (!apiMetrics || !apiMetrics.length) return result;
+  for (const m of apiMetrics) {
+    const scene = m.scene as keyof EvalRow['metrics'];
+    if (!result[scene]) continue;
+    const key = m.metric_key;
+    if (key !== 'coverage' && key !== 'token' && key !== 'duration') continue;
+    let val = Number(m.metric_value) || 0;
+    // coverage 后端存百分比(0~100)，前端用 0~1
+    if (key === 'coverage') val = val / 100;
+    result[scene][key] = val;
+  }
+  return result;
+}
+
+// 判断某场景是否已做（后端有返回数据）—— 后端未返回的场景视为"未评测"
+function isSceneDone(row: EvalRow, scene: keyof EvalRow['metrics']): boolean {
+  const m = row.metrics[scene];
+  if (!m) return false;
+  // 三个指标全为 0 视为未做（后端未返回该场景数据时 buildMetricsFromApi 填充为空对象）
+  return m.coverage !== 0 || m.token !== 0 || m.duration !== 0;
+}
+
+// ---- 手动分析字段解析 ----
+/** 后端 version_name/req_code 正常为 JSON 数组字符串（如 "[\"US123\"]"），也可能直接返回数组，需兼容解析 */
+function parseEvalArrayField(v: string | string[] | null | undefined): string[] {
+  if (!v) return [];
+  // 后端已返回真数组：直接使用
+  if (Array.isArray(v)) return v.map(String).filter(Boolean);
+  if (typeof v !== 'string') return [];
+  try {
+    const parsed = JSON.parse(v);
+    if (Array.isArray(parsed)) return parsed.map(String).filter(Boolean);
+    return [];
+  } catch {
+    return [];
+  }
+}
+/** 列表接口 session_id 为 JSON 数组字符串；详情接口 session_ids 为已解码数组 */
+function parseEvalSessions(v: string | string[] | null | undefined): string[] {
+  if (Array.isArray(v)) return v;
+  if (!v) return [];
+  try {
+    const parsed = JSON.parse(v);
+    return Array.isArray(parsed) ? parsed.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+/** ai_ratio 为 0~1 比例（后端返回数字或字符串），转百分比展示；空/null 返回 '' */
+function formatAiRatio(v: string | number | null | undefined): string {
+  if (v === null || v === undefined || v === '') return '';
+  const num = parseFloat(String(v));
+  if (Number.isNaN(num)) return '';
+  const percent = num <= 1 ? num * 100 : num;
+  return `${Number(percent.toFixed(0))}%`;
+}
+const REFLOW_ANALYSIS_STATUS_LABELS: Record<string, string> = {
+  pending: '待分析', processing: '分析中', done: '已完成', ignored: '已忽略',
+};
+function reflowAnalysisStatusLabel(s: string): string {
+  return REFLOW_ANALYSIS_STATUS_LABELS[s] || s || '';
+}
+
+function apiRowToLocal(api: ApiEvalRow): EvalRow {
+  return {
+    task_name: api.task_name,
+    task_source: api.task_source,
+    eval_type: api.eval_type,
+    status: api.status,
+    creator: api.creator,
+    creator_name: api.creator_name ?? null,
+    created_at: api.created_at,
+    eval_duration: api.eval_duration ?? 0,
+    reflow_duration: (api.reflow_duration ?? 0) as number,
+    trigger_mode: (api.trigger_mode as 'auto' | 'manual') ?? 'manual',
+    reflow_opinions: (api.reflow_opinions || []) as ReflowOpinion[],
+    reflow_expect: (api.reflow_expect as EvalConclusion) ?? '',
+    reflow_status: api.reflow_status,
+    has_reflow: (api.has_reflow ?? 0) as number,
+    session_ids: parseEvalSessions(api.session_ids),
+    version_name: parseEvalArrayField(api.version_names),
+    req_code: parseEvalArrayField(api.req_codes),
+    ai_ratio: String(api.ai_ratio ?? ''),
+    ai_usage: (api.ai_usage ?? '') as string,
+    reflow_analysis_status: ((api.reflow_analysis_status ?? '') as ReflowStatus | ''),
+    metrics: buildMetricsFromApi(api.metrics),
+    // 附加后端主键 id，供后续接口使用
+    _id: api.id,
+  } as EvalRow;
+}
+function avg(arr: number[]): number {
+  if (!arr.length) return 0;
+  return arr.reduce((a, b) => a + b, 0) / arr.length;
+}
+
+const evalSummary = computed<EvalSummary>(() => {
+  const list = evalRows.value;
+  const build = (l: EvalRow[]): EvalStageSummary => {
+    if (!l.length) return { count: 0, avgCoverage: 0, coverageGain: 0, avgDuration: 0 };
+    return {
+      count: l.length,
+      avgCoverage: avg(l.map(r => r.metrics.full.coverage)),
+      coverageGain: avg(l.map(r => r.metrics.full.coverage - r.metrics.baseline.coverage)),
+      avgDuration: avg(l.map(r => r.metrics.full.duration)),
+    };
+  };
+  const stat = build(list);
+  return { design: stat, develop: stat, test: stat };
+});
+
+// ============== 汇总区图表 ==============
+const summaryMetric = ref<SummaryMetricKey>('coverage');
+
+const SCENE_LABELS = ['无知识', '仅产业知识', '仅作业知识', '仅领域知识', '全量知识'];
+const SCENE_KEYS: ('baseline' | 'work_knowledge' | 'product_knowledge' | 'field_knowledge' | 'full')[] = ['baseline', 'product_knowledge', 'work_knowledge', 'field_knowledge', 'full'];
+const SCENE_COLORS = ['#b0b4bd', '#7c9ce8', '#7dcfb6', '#d4a3c4', '#7c9ce8'];
+
+function avgMetricByScene(list: EvalRow[], kind: SummaryMetricKey, scene: 'baseline' | 'work_knowledge' | 'product_knowledge' | 'field_knowledge' | 'full'): number {
+  if (!list.length) return 0;
+  return avg(list.map(r => r.metrics[scene][kind]));
+}
+
+function evalChartOption(stage: 'design' | 'develop' | 'test') {
+  const list = evalRows.value;
+
+  const kind = summaryMetric.value;
+  const values = SCENE_KEYS.map(sc => avgMetricByScene(list, kind, sc));
+  const baseline = values[0];
+
+  const fmtValue = (v: number) => {
+    if (kind === 'coverage') return (v * 100).toFixed(1) + '%';
+    if (kind === 'token') return (v / 1000).toFixed(1) + 'K';
+    return fmtDur(v);
+  };
+
+  const fmtChange = (v: number, base: number) => {
+    if (base === 0) return '';
+    if (kind === 'coverage') {
+      const diff = (v - base) * 100;
+      const sign = diff > 0 ? '+' : '';
+      return `${sign}${diff.toFixed(1)}pp`;
+    }
+    if (kind === 'token') {
+      const diff = (v - base) / 1000;
+      const sign = diff > 0 ? '+' : '';
+      return `${sign}${diff.toFixed(1)}K`;
+    }
+    const diff = Math.round(v - base);
+    const sign = diff > 0 ? '+' : '';
+    return `${sign}${diff}s`;
+  };
+
+  const stageColor = stage === 'design' ? '#7c9ce8' : stage === 'develop' ? '#7dcfb6' : '#d4a3c4';
+
+  return {
+    grid: { left: 48, right: 16, top: 24, bottom: 28 },
+    tooltip: {
+      trigger: 'axis' as const,
+      axisPointer: { type: 'shadow' as const },
+      formatter: (params: any) => {
+        const p = params[0];
+        const i = p.dataIndex;
+        if (p.value === 0) return `${p.name}<br/>无数据`;
+        const base = values[0];
+        if (i === 0) return `${p.name}<br/>${fmtValue(p.value)}`;
+        const change = fmtChange(p.value, base);
+        return `${p.name}<br/>${fmtValue(p.value)}${change ? '<br/>较无知识：' + change : ''}`;
+      },
+    },
+    xAxis: {
+      type: 'category' as const,
+      data: SCENE_LABELS,
+      axisLabel: { fontSize: 10, color: '#758095', interval: 0, rotate: 0 },
+      axisLine: { lineStyle: { color: '#dfe4ed' } },
+      axisTick: { show: false },
+    },
+    yAxis: {
+      type: 'value' as const,
+      axisLabel: {
+        fontSize: 10,
+        color: '#909399',
+        formatter: (v: number) => {
+          if (kind === 'coverage') return (v * 100).toFixed(0) + '%';
+          if (kind === 'token') return (v / 1000).toFixed(0) + 'K';
+          return (v / 3600).toFixed(1).replace(/\.0$/, '') + 'h';
+        },
+      },
+      splitLine: { lineStyle: { color: '#f0f2f5' } },
+    },
+    series: [
+      {
+        type: 'bar' as const,
+        data: values.map((v, i) => ({
+          value: v,
+          itemStyle: { color: v === 0 ? '#e8ebf0' : SCENE_COLORS[i], borderRadius: [4, 4, 0, 0] },
+        })),
+        barWidth: '52%',
+        label: {
+          show: true,
+          position: 'top' as const,
+          fontSize: 10,
+          color: stageColor,
+          formatter: (p: any) => {
+            const i = p.dataIndex;
+            if (p.value === 0) return '无数据';
+            if (i === 0) return fmtValue(p.value);
+            const change = fmtChange(p.value, baseline);
+            return fmtValue(p.value) + (change ? '\n' + change : '');
+          },
+        },
+      },
+    ],
+  };
+}
+
+function loadEvalData() {
+  if (!scopeValid()) return;
+  // 调用后端评测任务列表接口（按 scope 传 dept_name/product_id/pdu_name，含分页和筛选）
+  kcService.getEvalTaskList({
+    ...scopeFilterParams(),
+    status: evalFilter.status || undefined,
+    reflow_status: evalFilter.reflowStatus || undefined,
+    keyword: evalFilter.reqTitle.trim() || undefined,
+    creator: evalFilter.creator.trim() || undefined,
+    // 手动分析筛选：选中完整值为精确匹配，回车原始输入由后端模糊匹配
+    ai_usage: evalFilter.aiUsage || undefined,
+    reflow_analysis_status: evalFilter.reflowAnalysisStatus || undefined,
+    req_code: reqCodeSearch.state.text.trim() || undefined,
+    version_name: versionNameSearch.state.text.trim() || undefined,
+    page: evalPage.value,
+    page_size: evalPageSize.value,
+  }).then(res => {
+    evalRows.value = (res.list || []).map(apiRowToLocal);
+    evalTotal.value = res.total || 0;
+  }).catch(err => {
+    console.error('加载评测任务列表失败', err);
+    evalRows.value = [];
+    evalTotal.value = 0;
+  });
+}
+
+// ============== 生命周期清理 ==============
+onBeforeUnmount(() => {
+  discardSkillPrefetch();
+  skillDisposed = true; skillContext++; pickerSession++; pickerRequest++; skillAbort.abort();
+  skillViewAbort.abort();
+  stopSkillDetailRetry();
+  skillDetailAbort?.abort();
+  stopPollingSkillResults();
+});
+watch(() => props.scope, () => {
+  skillContext++; skillAbort.abort(); skillAbort = new AbortController(); stopSkillViewRequests();
+  pickerSession++; pickerRequest++; selectingAllSkills.value = false; skillListLoading.value = false;
+  evalModalVisible.value = false; skillForm.selected.clear(); evaluableSkills.value = []; skillListTotal.value = 0;
+  closeSkillDrawer(); skillResults.value = []; skillTotal.value = 0; skillResultsError.value = '';
+  displayedSkillPage = ''; recentSkillDetails.clear();
+  skillSubmission.value = null; skillObservationNotice.value = ''; Object.keys(pendingSkillObservations).forEach(id => delete pendingSkillObservations[id]);
+  skillPage.value = 1; skillJumpPage.value = 1;
+  // 切换 scope（部门/产品/PDU）后旧筛选条件对新范围无意义，统一清空
+  resetEvalFilterState();
+  if (scopeValid() && evalTab.value === 'knowledge') {
+    loadEvalData();
+    void loadEvalOverviewStats();
+    if (skillScopeValid()) scheduleSkillPrefetch();
+  }
+  else { evalRows.value = []; evalTotal.value = 0; }
+  if (evalTab.value === 'skill' && skillScopeValid()) { void loadSkillModes(); void loadSkillResults(); }
+}, { immediate: true, deep: true });
+
+// ============== 行点击打开侧边栏 ==============
+const drawerVisible = ref(false);
+const activeRow = ref<EvalRow | null>(null);
+const reflowDetail = ref<EvalReflowDetail | null>(null);
+// 会话分析页面地址前缀 + session_id 即为完整跳转链接
+const SESSION_ANALYSIS_URL_PREFIX = 'https://corealm-green.rnd.huawei.com/ipdgo/static/CORENETWORKDATAPLATF/plugins/plug_500000011036/index.html#/aiCockpit/sessionAnalysis/';
+// 会话分析 ID 列表：回流详情返回，展示于"知识错漏分析"标题旁，点击跳转会话分析页面
+const reflowSessionIds = computed<string[]>(() =>
+    (reflowDetail.value?.session_ids || []).map(s => s.trim()).filter(Boolean));
+// 手动分析字段任一有值时才在"基础信息"中展示对应区块（老任务全为空则整体隐藏）
+const hasManualAnalysisInfo = computed(() => {
+  const r = activeRow.value;
+  if (!r) return false;
+  return !!(r.version_name.length || r.req_code.length || formatAiRatio(r.ai_ratio)
+      || r.ai_usage || r.reflow_analysis_status || r.session_ids.length);
+});
+// 表格内短 ID 展示：仅前 8 位（完整 ID 在详情抽屉展示）
+function shortSessionId(sid: string): string {
+  return sid.length > 8 ? sid.slice(0, 8) : sid;
+}
+type DrawerTab = 'detail' | 'reflow';
+const drawerTab = ref<DrawerTab>('detail');
+// 无回流阶段的任务不展示"知识回流"页签，仅保留"知识评测"
+const drawerTabs = computed<{ key: DrawerTab; label: string }[]>(() => {
+  const tabs: { key: DrawerTab; label: string }[] = [
+    { key: 'detail', label: '知识评测' },
+  ];
+  if (activeRow.value?.has_reflow) {
+    tabs.push({ key: 'reflow', label: '知识回流' });
+  }
+  return tabs;
+});
+
+// 打开评测详情抽屉；tab 指定初始页签（默认 'detail' 知识评测；回流增益比列点击传 'reflow' 直达知识回流页）
+function openDrawer(r: EvalRow, tab: DrawerTab = 'detail') {
+  activeRow.value = r;
+  // 无回流阶段的任务不展示"知识回流"页签，回落"知识评测"
+  drawerTab.value = r.has_reflow ? tab : 'detail';
+  drawerVisible.value = true;
+  reflowDetail.value = null;
+  // 代码对比：两页签选中场景重置（数据加载后由 watch 自动选中默认场景）
+  evalDetailDiffs.value = [];
+  evalActiveScene.value = '';
+  replayActiveScene.value = '';
+  // 知识追溯：先清空，接口返回后填充
+  stageKnowledge.value = {};
+  closeTraceItem();
+  // 加载主表详情（补全 metrics + stage_knowledge）
+  if (r._id) {
+    kcService.getEvalTaskDetail(r._id).then(detail => {
+      if (activeRow.value && activeRow.value._id === r._id) {
+        // taskDetail 返回 {base_info, metrics, diffs, stage_knowledge}，直接映射到 activeRow
+        const bi = detail.base_info;
+        evalDetailDiffs.value = detail.diffs || [];
+        stageKnowledge.value = (detail.stage_knowledge || {}) as Record<string, TraceKnowledgeItem[]>;
+        // 详情 metrics 为按场景嵌套对象，且可能缺失场景（如 before_improved）或用 0 填充未评测场景。
+        // 不能整体覆盖列表已有指标，否则关闭详情后"知识增益/回流增益比"列会变成 —。
+        // 按场景合并：仅用详情中真正有数据的场景覆盖，其余保留列表原值。
+        const detailMetrics = (detail.metrics || {}) as Partial<Record<keyof EvalRow['metrics'], EvalMetrics | null>>;
+        const mergedMetrics = { ...activeRow.value.metrics };
+        for (const scene of Object.keys(detailMetrics) as (keyof EvalRow['metrics'])[]) {
+          const m = detailMetrics[scene];
+          if (!m) continue;
+          if (!(m.coverage || m.token || m.duration)) continue;
+          mergedMetrics[scene] = {
+            coverage: m.coverage,
+            token: m.token,
+            duration: m.duration,
+            coverage_detail: m.coverage_detail ?? null,
+          };
+        }
+        activeRow.value.metrics = mergedMetrics;
+        activeRow.value.eval_duration = bi.eval_duration ?? 0;
+        activeRow.value.reflow_duration = bi.reflow_duration ?? 0;
+        activeRow.value.creator_name = bi.creator_name ?? null;
+        activeRow.value.status = bi.status;
+        activeRow.value.trigger_mode = bi.trigger_mode;
+        // 手动分析新增字段（详情接口 session_ids/version_names/req_codes 已是数组，勿再 parse）
+        activeRow.value.session_ids = Array.isArray(bi.session_ids) ? bi.session_ids : [];
+        activeRow.value.version_name = parseEvalArrayField(bi.version_names);
+        activeRow.value.req_code = parseEvalArrayField(bi.req_codes);
+        activeRow.value.ai_ratio = String(bi.ai_ratio ?? '');
+        activeRow.value.ai_usage = bi.ai_usage ?? '';
+        activeRow.value.reflow_analysis_status = (bi.reflow_analysis_status ?? '') as ReflowStatus | '';
+        // 同步回列表
+        const target = evalRows.value.find(e => e._id === r._id);
+        if (target) Object.assign(target, activeRow.value);
+      }
+    }).catch(err => console.error('加载评测详情失败', err));
+    // 加载回流详情
+    kcService.getEvalTaskReflow(r._id).then(detail => {
+      reflowDetail.value = detail;
+      // 回填 reflow_opinions 到 activeRow
+      if (activeRow.value && activeRow.value._id === r._id) {
+        activeRow.value.reflow_opinions = detail.reflow_opinions || [];
+      }
+    }).catch(err => console.error('加载回流详情失败', err));
+  }
+}
+function closeDrawer() {
+  drawerVisible.value = false;
+  activeRow.value = null;
+  reflowDetail.value = null;
+}
+
+// ---- 需求重放代码对比（reflow.diffs: baseline=知识改进前 / improved=知识改进后 / gold=标准答案） ----
+type ReplayDiffKey = 'before' | 'after' | 'gold';
+interface ReplayDiffSection {
+  key: ReplayDiffKey;
+  label: string;
+  diffContent: string;
+}
+const replayActiveScene = ref<ReplayDiffKey | ''>('');
+const replayDiffSections = computed<ReplayDiffSection[]>(() => {
+  const defs: { key: ReplayDiffKey; label: string; scene: string }[] = [
+    { key: 'before', label: '知识改进前', scene: 'baseline' },
+    { key: 'after', label: '知识改进后', scene: 'improved' },
+    { key: 'gold', label: '用户真实MR', scene: 'gold' },
+  ];
+  const diffs = reflowDetail.value?.repo_reflow?.diffs || reflowDetail.value?.diffs || [];
+  return defs
+      .map(d => {
+        const row = diffs.find(x => x.scene === d.scene);
+        return { key: d.key, label: d.label, diffContent: row?.diff_content || '' };
+      })
+      .filter(d => d.diffContent);
+});
+// 场景页签默认选中：数据加载后若当前选中场景不在列表中，取第一个有数据的场景
+watch(replayDiffSections, secs => {
+  if (!secs.some(s => s.key === replayActiveScene.value)) {
+    replayActiveScene.value = (secs[0] || { key: '' as const }).key;
+  }
+}, { immediate: true });
+
+// ---- 知识评测页签：需求重放代码对比（taskDetail.diffs，diff_type=eval，按知识场景） ----
+const SCENE_LABELS_FULL: { key: 'baseline' | 'work_knowledge' | 'product_knowledge' | 'field_knowledge' | 'full'; label: string }[] = [
+  { key: 'baseline', label: '无知识' },
+  { key: 'product_knowledge', label: '仅产业知识' },
+  { key: 'work_knowledge', label: '仅作业知识' },
+  { key: 'field_knowledge', label: '仅领域知识' },
+  { key: 'full', label: '全量知识' },
+];
+const evalDetailDiffs = ref<EvalDiffRow[]>([]);
+
+// ---- 知识评测页签：SDD 环节知识追溯（demo：仅全量知识场景，暂用 mock 数据，后端接口就绪后替换） ----
+interface TraceKnowledgeItem {
+  knowledge_id?: string;
+  knowledge_name?: string;
+  source?: string;   // 知识来源: core_init/rule/stage_artifact/coreinsight 等
+  origin?: string;
+  step?: string;
+  path?: string;
+  content_complete?: boolean;
+  // 知识内容：单片段字符串或多片段字符串数组（弹窗按片段分块展示）
+  content?: string | string[];
+}
+interface TraceLane {
+  key: string;
+  label: string;
+  items: TraceKnowledgeItem[];
+}
+// 来源标注：场景枚举映射为中文标签，来源原值兜底展示，未知来源时降级显示"知识"
+const TRACE_SOURCE_LABELS: Record<string, string> = {
+  product_knowledge: '产业知识',
+  work_knowledge: '作业知识',
+  field_knowledge: '领域知识',
+  intermediate_artifact: '中间产物',
+};
+function traceSourceLabel(s?: string): string {
+  if (!s) return '知识';
+  return TRACE_SOURCE_LABELS[s] || s;
+}
+// 标签配色：产业知识-蓝、作业知识-绿、领域知识-黄、中间产物-紫
+const TRACE_SOURCE_CLASSES: Record<string, string> = {
+  product_knowledge: 'is-product',
+  work_knowledge: 'is-work',
+  field_knowledge: 'is-field',
+  intermediate_artifact: 'is-artifact',
+};
+function traceSourceClass(s?: string): string {
+  return (s && TRACE_SOURCE_CLASSES[s]) || '';
+}
+// SDD 环节知识追溯（taskDetail 接口 stage_knowledge，仅全量知识场景内联返回）
+const stageKnowledge = ref<Record<string, TraceKnowledgeItem[]>>({});
+const TRACE_STEPS: { key: string; label: string }[] = [
+  { key: 'init', label: 'core-init' },
+  { key: 'explore', label: 'core-explore' },
+  { key: 'design', label: 'core-design' },
+  { key: 'apply', label: 'core-apply' },
+];
+// 4 个环节泳道（仅全量知识场景数据）
+const traceLanes = computed<TraceLane[]>(() =>
+    TRACE_STEPS.map(s => ({ ...s, items: stageKnowledge.value[s.key] || [] }))
+);
+const traceHasData = computed(() => traceLanes.value.some(l => l.items.length));
+const traceSummary = computed(() => {
+  const total = traceLanes.value.reduce((n, lane) => n + lane.items.length, 0);
+  return total ? `全量知识场景 ${total} 条知识` : '暂无知识数据';
+});
+// 知识追溯片段：点击条目打开弹窗展示知识内容（可拖动，多片段按片段分块展示）
+const activeTraceItem = ref<{ laneLabel: string; name: string; sourceLabel: string; sourceClass: string; fragments: string[] } | null>(null);
+// content 归一为片段数组：字符串/空串/数组统一处理
+function traceFragments(c?: string | string[]): string[] {
+  if (Array.isArray(c)) return c.filter(f => f && f.trim());
+  return c && c.trim() ? [c] : [];
+}
+function openTraceItem(laneLabel: string, it: TraceKnowledgeItem) {
+  const fragments = traceFragments(it.content);
+  if (!fragments.length) return;
+  resetModalDrag('traceItem');
+  activeTraceItem.value = {
+    laneLabel,
+    name: it.knowledge_name || it.path || it.knowledge_id || '未命名知识',
+    sourceLabel: traceSourceLabel(it.source),
+    sourceClass: traceSourceClass(it.source),
+    fragments,
+  };
+}
+function closeTraceItem() {
+  activeTraceItem.value = null;
+}
+const evalActiveScene = ref('');
+const evalReplayDiffSections = computed(() => {
+  const defs: { scene: string; label: string }[] = [
+    ...SCENE_LABELS_FULL.map(s => ({ scene: s.key, label: s.label })),
+    { scene: 'gold', label: '用户真实MR' },
+  ];
+  return defs
+      .map(d => {
+        const row = evalDetailDiffs.value.find(x => x.scene === d.scene);
+        return { key: d.scene, label: d.label, diffContent: row?.diff_content || '' };
+      })
+      .filter(d => d.diffContent);
+});
+// 场景页签默认选中：数据加载后若当前选中场景不在列表中，默认取第一个页签
+watch(evalReplayDiffSections, secs => {
+  if (!secs.some(s => s.key === evalActiveScene.value)) {
+    evalActiveScene.value = (secs[0] || { key: '' }).key;
+  }
+}, { immediate: true });
+
+// ---- 代码对比：放大全屏查看当前场景左/右两栏对比 ----
+const fullscreenDiff = ref<{ label: string; diffContent: string } | null>(null);
+function expandEvalDiffFullscreen() {
+  const sec = evalReplayDiffSections.value.find(s => s.key === evalActiveScene.value);
+  if (sec) { resetModalDrag('fullscreenDiff'); fullscreenDiff.value = { label: sec.label, diffContent: sec.diffContent }; }
+}
+function expandReplayDiffFullscreen() {
+  const sec = replayDiffSections.value.find(s => s.key === replayActiveScene.value);
+  if (sec) { resetModalDrag('fullscreenDiff'); fullscreenDiff.value = { label: sec.label, diffContent: sec.diffContent }; }
+}
+function expandRepoSuggestionDiff(s: { file_name: string; diff: string }) {
+  if (s.diff) { resetModalDrag('fullscreenDiff'); fullscreenDiff.value = { label: s.file_name || '代码变化', diffContent: s.diff }; }
+}
+
+// ---- GitHub 风格 diff 渲染 ----
+type DiffRowType = 'context' | 'add' | 'del' | 'hunk' | 'meta';
+interface DiffRow {
+  leftNum: number | null;
+  rightNum: number | null;
+  type: DiffRowType;
+  leftContent: string;
+  rightContent: string;
+}
+interface DiffFile {
+  oldName: string;
+  newName: string;
+  rows: DiffRow[];
+}
+function parseUnifiedDiff(diffText: string): DiffFile[] {
+  const files: DiffFile[] = [];
+  const lines = diffText.split('\n');
+  let cur: DiffFile | null = null;
+  let leftNum = 0;
+  let rightNum = 0;
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    // 文件头
+    if (line.startsWith('--- ')) {
+      const newName = (lines[i + 1] || '').startsWith('+++ ') ? lines[i + 1].slice(4).trim() : '';
+      cur = { oldName: line.slice(4).trim(), newName: newName.replace(/^b\//, ''), rows: [] };
+      files.push(cur);
+      i += 2;
+      continue;
+    }
+    if (!cur) {
+      // 没有 --- /+++ 头，把整段当作单文件
+      cur = { oldName: '', newName: '', rows: [] };
+      files.push(cur);
+    }
+    // hunk 头
+    const hunkMatch = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+    if (hunkMatch) {
+      leftNum = parseInt(hunkMatch[1], 10);
+      rightNum = parseInt(hunkMatch[2], 10);
+      cur.rows.push({ leftNum: null, rightNum: null, type: 'hunk', leftContent: line, rightContent: line });
+      i++;
+      continue;
+    }
+    if (line.startsWith('-')) {
+      cur.rows.push({ leftNum: leftNum++, rightNum: null, type: 'del', leftContent: line.slice(1), rightContent: '' });
+    } else if (line.startsWith('+')) {
+      cur.rows.push({ leftNum: null, rightNum: rightNum++, type: 'add', leftContent: '', rightContent: line.slice(1) });
+    } else if (line.startsWith(' ')) {
+      cur.rows.push({ leftNum: leftNum++, rightNum: rightNum++, type: 'context', leftContent: line.slice(1), rightContent: line.slice(1) });
+    } else {
+      // 空行或其他
+      cur.rows.push({ leftNum: leftNum++, rightNum: rightNum++, type: 'context', leftContent: line, rightContent: line });
+    }
+    i++;
+  }
+  return files;
+}
+function getDiffRows(diffText: string): DiffRow[] {
+  const files = parseUnifiedDiff(diffText);
+  const rows: DiffRow[] = [];
+  files.forEach((f, fi) => {
+    if (fi > 0) rows.push({ leftNum: null, rightNum: null, type: 'meta', leftContent: '', rightContent: '' });
+    if (f.newName) {
+      rows.push({ leftNum: null, rightNum: null, type: 'meta', leftContent: '', rightContent: f.newName });
+    }
+    rows.push(...f.rows);
+  });
+  return rows;
+}
+
+// ---- 完整详情数据（基于 activeRow + 后端回流详情）----
+interface DrawerDiffSuggestion {
+  file_name: string;
+  change_desc: string;
+  diff: string;
+  // 知识改进建议明细（report 表格形式）
+  knowledge_id?: string;
+  knowledge_name?: string;
+  source?: string;
+  suggestion?: string;
+  uri?: string;
+  problem_category?: string;  // 知识问题分类
+  // 详情弹窗字段
+  is_gap?: boolean;
+  original_content?: string;
+  improved_content?: string;
+  content_summary?: string;
+  reason?: string;
+  remediation?: string;
+  triage_reason?: string;
+}
+
+// 知识详情弹窗
+const sugDetailVisible = ref(false);
+const activeSugDetail = ref<DrawerDiffSuggestion | null>(null);
+function openSugDetail(s: DrawerDiffSuggestion) {
+  activeSugDetail.value = s;
+  sugDetailVisible.value = true;
+  // 重置弹窗拖动偏移
+  resetModalDrag('sug');
+}
+function closeSugDetail() {
+  sugDetailVisible.value = false;
+  activeSugDetail.value = null;
+}
+// 可拖动弹窗（共享 .sug-detail-modal 结构）：以 header 为手柄，transform 偏移
+const modalDragOffsets = reactive<Record<string, { x: number; y: number }>>({
+  sug: { x: 0, y: 0 },       // 知识改进建议详情弹窗
+  fullscreenDiff: { x: 0, y: 0 },  // 代码对比放大弹窗（改进建议 diff）
+  traceItem: { x: 0, y: 0 }, // 知识追溯片段弹窗
+});
+let modalDraggingKey = '';
+let modalDragStartX = 0; let modalDragStartY = 0; let modalDragBaseX = 0; let modalDragBaseY = 0;
+function startModalDrag(key: string, e: MouseEvent) {
+  if ((e.target as HTMLElement).closest('.sug-detail-close')) return; // 关闭按钮不触发拖动
+  modalDraggingKey = key;
+  const off = modalDragOffsets[key] || (modalDragOffsets[key] = { x: 0, y: 0 });
+  modalDragStartX = e.clientX; modalDragStartY = e.clientY;
+  modalDragBaseX = off.x; modalDragBaseY = off.y;
+  window.addEventListener('mousemove', onModalDrag);
+  window.addEventListener('mouseup', stopModalDrag);
+  e.preventDefault();
+}
+function onModalDrag(e: MouseEvent) {
+  if (!modalDraggingKey) return;
+  const off = modalDragOffsets[modalDraggingKey];
+  if (!off) return;
+  off.x = modalDragBaseX + e.clientX - modalDragStartX;
+  off.y = modalDragBaseY + e.clientY - modalDragStartY;
+}
+function stopModalDrag() {
+  modalDraggingKey = '';
+  window.removeEventListener('mousemove', onModalDrag);
+  window.removeEventListener('mouseup', stopModalDrag);
+}
+function resetModalDrag(key: string) {
+  const off = modalDragOffsets[key];
+  if (off) { off.x = 0; off.y = 0; }
+}
+onMounted(() => {
+  document.addEventListener('mousedown', onThFilterGlobalMouseDown);
+});
+onBeforeUnmount(() => {
+  window.removeEventListener('mousemove', onModalDrag);
+  window.removeEventListener('mouseup', stopModalDrag);
+  document.removeEventListener('mousedown', onThFilterGlobalMouseDown);
+});
+
+// 用户输入汇总表（mock，待接口化）：行点击展开/收起全文
+const inputSummaryExpanded = reactive<Record<number, boolean>>({});
+function toggleInputSummary(idx: number) {
+  inputSummaryExpanded[idx] = !inputSummaryExpanded[idx];
+}
+
+// 功能覆盖率详情弹窗
+const coverageDetailVisible = ref(false);
+const activeCoverageDetail = ref<{
+  title: string;
+  detail: CoverageDetail | null;
+  sceneKey?: string;
+} | null>(null);
+function openCoverageDetail(title: string, detail: CoverageDetail | null | undefined, sceneKey?: string) {
+  if (!detail) return;
+  const hasFeatures = (detail.features && detail.features.length) || (detail.hunk_features && detail.hunk_features.length);
+  if (!hasFeatures) return;
+  Object.keys(coverageItemExpanded).forEach(k => { delete coverageItemExpanded[k]; });
+  activeCoverageDetail.value = { title, detail, sceneKey };
+  coverageDetailVisible.value = true;
+}
+// 评分明细条目（feature_scoring 已融合进 coverage_detail，按场景取 mock 或接口明细）
+interface EvidenceItem {
+  file_path?: string;
+  kind?: string;          // diff=unified diff 文本；addition/deletion=旧版代码片段
+  status?: string;        // available 等
+  code?: string;
+  line_id?: string;
+  line_ids?: string[];    // 证据链行标识（G000016/D000009 等）
+  hunk_id?: string;       // hunk 聚合型证据（lines 内为各文件证据）
+  lines?: EvidenceItem[];
+}
+interface FeatureScoringItem {
+  feature_id?: string;
+  title?: string;
+  description?: string;
+  acceptance_criteria?: string[];
+  score?: number;
+  status?: string;
+  reason?: string;
+  gold_evidence?: EvidenceItem[];
+  generated_evidence?: EvidenceItem[];
+}
+// 证据归一化：hunk 聚合型展开 lines，其余原样
+function flatEvidence(list?: EvidenceItem[]): EvidenceItem[] {
+  const out: EvidenceItem[] = [];
+  for (const e of list || []) {
+    if (!e) continue;
+    if (e.hunk_id && Array.isArray(e.lines) && e.lines.length) out.push(...e.lines);
+    else out.push(e);
+  }
+  return out;
+}
+// 是否为 unified diff 格式证据（新版格式，需 diff 高亮渲染）
+function isDiffEvidence(ev: EvidenceItem): boolean {
+  return !!ev.code && (ev.kind === 'diff' || ev.code.startsWith('diff --git'));
+}
+const COVERAGE_STATUS_LABELS: Record<string, { label: string; cls: string }> = {
+  complete: { label: '完全实现', cls: 'st-complete' },
+  partial: { label: '部分实现', cls: 'st-partial' },
+  contradicted: { label: '与预期矛盾', cls: 'st-contradicted' },
+  missing: { label: '未实现', cls: 'st-missing' },
+  assessed: { label: '已评估', cls: 'st-assessed' },
+};
+function coverageStatus(status?: string): { label: string; cls: string } {
+  return COVERAGE_STATUS_LABELS[status || ''] || { label: status || '—', cls: 'st-assessed' };
+}
+// 弹窗展示的评分明细：feature_scoring 已融合进 coverage_detail，直接消费接口明细。
+// coverage_detail 含完整评分结构（feature_id/状态/证据链）→ 结构化展示；
+// 否则降级为原始 description+score 列表。
+const coverageScoringBlocks = computed<{ features: FeatureScoringItem[]; hunk_features: FeatureScoringItem[] } | null>(() => {
+  const active = activeCoverageDetail.value;
+  if (!active) return null;
+  const d = active.detail;
+  if (!d) return null;
+  const items = [...(d.features || []), ...(d.hunk_features || [])];
+  const hasFullStructure = items.some(it => it && !!(it.feature_id || it.status || it.reason || it.gold_evidence || it.generated_evidence));
+  if (hasFullStructure) {
+    return { features: (d.features || []) as FeatureScoringItem[], hunk_features: (d.hunk_features || []) as FeatureScoringItem[] };
+  }
+  const plain = (list: any[]) => (list || []).map(it => ({ description: it.description, score: it.score }));
+  return { features: plain(d.features), hunk_features: plain(d.hunk_features) };
+});
+// 条目展开状态（key: 'f-{idx}' / 'h-{idx}'）
+const coverageItemExpanded = reactive<Record<string, boolean>>({});
+function toggleCoverageItem(key: string) {
+  coverageItemExpanded[key] = !coverageItemExpanded[key];
+}
+
+// 功能覆盖率计算：features得分总和/features总数*0.7 + hunk_features得分总和/hunk_features总数*0.3
+function computeCoverage(detail: CoverageDetail | null | undefined): number {
+  if (!detail) return 0;
+  const f = detail.features || [];
+  const h = detail.hunk_features || [];
+  const fTotal = f.length;
+  const hTotal = h.length;
+  const fSum = f.reduce((s, it) => s + (Number(it.score) || 0), 0);
+  const hSum = h.reduce((s, it) => s + (Number(it.score) || 0), 0);
+  let val = 0;
+  if (fTotal > 0) val += (fSum / fTotal) * 0.7;
+  if (hTotal > 0) val += (hSum / hTotal) * 0.3;
+  return val;
+}
+function coveragePercent(detail: CoverageDetail | null | undefined): string {
+  return (computeCoverage(detail) * 100).toFixed(1) + '%';
+}
+// 得分等级：0 → red / 0.5 → yellow / 1 → green，其它值就近映射
+function scoreLevel(score: number | string | undefined): 'red' | 'yellow' | 'green' {
+  const s = Number(score);
+  if (!Number.isFinite(s)) return 'red';
+  if (s <= 0) return 'red';
+  if (s < 1) return 'yellow';
+  return 'green';
+}
+function scoreLabel(score: number | string | undefined): string {
+  // 1.0 / 0.5 / 0.0（保留一位小数）
+  return Number(score || 0).toFixed(1);
+}
+// 覆盖率计算过程聚合数据
+function coverageCalcParts(detail: CoverageDetail | null | undefined) {
+  const f = detail?.features || [];
+  const h = detail?.hunk_features || [];
+  const fSum = f.reduce((s, it) => s + (Number(it.score) || 0), 0);
+  const hSum = h.reduce((s, it) => s + (Number(it.score) || 0), 0);
+  const fTotal = f.length;
+  const hTotal = h.length;
+  const fAvg = fTotal > 0 ? fSum / fTotal : 0;
+  const hAvg = hTotal > 0 ? hSum / hTotal : 0;
+  const fPart = fTotal > 0 ? fAvg * 0.7 : 0;
+  const hPart = hTotal > 0 ? hAvg * 0.3 : 0;
+  return { fSum, hSum, fTotal, hTotal, fAvg, hAvg, fPart, hPart };
+}
+function closeCoverageDetail() {
+  coverageDetailVisible.value = false;
+  activeCoverageDetail.value = null;
+  Object.keys(coverageItemExpanded).forEach(k => { delete coverageItemExpanded[k]; });
+}
+
+
+const drawerSuggestions = computed<DrawerDiffSuggestion[]>(() => {
+  const r = activeRow.value;
+  if (!r) return [];
+  // 优先使用后端回流详情中的非代码仓建议
+  const rd = reflowDetail.value;
+  if (rd && rd.non_repo_reflow && rd.non_repo_reflow.suggestions && rd.non_repo_reflow.suggestions.length) {
+    // 改进建议内容包含"无需改进"的行不展示；source=field_knowledge 的行无价值，不展示
+    return rd.non_repo_reflow.suggestions
+        .filter(s => !(s.suggestion || '').includes('无需改进') && s.source !== 'field_knowledge')
+        .map(s => ({
+          file_name: s.knowledge_name || s.knowledge_id || '-',
+          knowledge_id: s.knowledge_id,
+          knowledge_name: s.knowledge_name,
+          source: s.source,
+          suggestion: s.suggestion,
+          uri: s.uri,
+          problem_category: s.problem_category,
+          is_gap: s.is_gap,
+          original_content: s.original_content,
+          improved_content: s.improved_content,
+          content_summary: s.content_summary,
+          reason: s.reason,
+          remediation: s.remediation,
+          triage_reason: s.triage_reason,
+          change_desc: '',
+          diff: '',
+        }));
+  }
+  return [];
+});
+
+// 代码仓知识改进建议（diff 卡片形式）
+const drawerRepoSuggestions = computed<DrawerDiffSuggestion[]>(() => {
+  const r = activeRow.value;
+  if (!r) return [];
+  // 优先使用后端回流详情中的代码仓建议
+  const rd = reflowDetail.value;
+  if (rd && rd.repo_reflow && rd.repo_reflow.suggestions && rd.repo_reflow.suggestions.length) {
+    return rd.repo_reflow.suggestions.map(s => ({
+      file_name: s.file_name,
+      change_desc: s.change_desc,
+      diff: s.diff,
+    }));
+  }
+  return [];
+});
